@@ -51,11 +51,20 @@ jobs:
         run: |
           $dll = Join-Path $env:GITHUB_WORKSPACE 'artifacts\Fann2MQL.dll'
           $fann = Join-Path $env:GITHUB_WORKSPACE 'artifacts\fanndouble.dll'
-          $headers = (& dumpbin /headers $dll 2>&1 | Out-String)
+          # Locate the Visual Studio toolchain's x86-targeting DUMPBIN.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (!(Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $vsPath = & $vswhere -latest -products '*' -property installationPath
+          if (!$vsPath) { throw 'Visual Studio installation was not found.' }
+          $dumpbin = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe') |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (!$dumpbin) { throw 'x86-targeting dumpbin.exe was not found in the Visual Studio installation.' }
+
+          $headers = (& $dumpbin /headers $dll 2>&1 | Out-String)
           if ($headers -notmatch '14C machine \(x86\)') { throw 'Fann2MQL.dll is not x86 (IMAGE_FILE_MACHINE_I386).' }
-          $fannHeaders = (& dumpbin /headers $fann 2>&1 | Out-String)
+          $fannHeaders = (& $dumpbin /headers $fann 2>&1 | Out-String)
           if ($fannHeaders -notmatch '14C machine \(x86\)') { throw 'fanndouble.dll is not x86.' }
-          $exports = (& dumpbin /exports $dll 2>&1 | Out-String)
+          $exports = (& $dumpbin /exports $dll 2>&1 | Out-String)
           if ($exports -notmatch 'f2M_create_standard_array') { throw 'Required export f2M_create_standard_array is missing.' }
           if ($exports -notmatch 'f2M_create_standard') { throw 'Legacy export f2M_create_standard is missing.' }
           Write-Host 'Verified: both DLLs are x86 and required exports are present.'
