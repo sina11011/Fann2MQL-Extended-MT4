@@ -267,20 +267,21 @@ FANN2MQL_API int __stdcall f2M_train(int ann, double *input_vector, double *outp
  * Returns:
  *  0 on success and -1 on error
  */
-FANN2MQL_API int __stdcall f2M_train_fast(int ann, double *input_vector, double *output_vector)
+FANN2MQL_API int __stdcall f2M_train_fast(
+    int ann,
+    double *input_vector,
+    double *output_vector
+)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    if (ann < 0 || ann > _ann || _fanns[ann] == NULL)
+        return -1;
 
-	/* the input or output vector is empty */
-	if (input_vector==NULL || output_vector==NULL) return -1;
+    if (input_vector == NULL || output_vector == NULL)
+        return -1;
 
-	//fann_train(_fanns[ann], input_vector, output_vector);
-	fann_compute_MSE(_fanns[ann], output_vector);
-	fann_backpropagate_MSE(_fanns[ann]);
-	fann_update_weights(_fanns[ann]);
+    fann_train(_fanns[ann], input_vector, output_vector);
 
-	return (0);
+    return 0;
 }
 
 /* Test with a set of inputs, and a set of desired outputs.
