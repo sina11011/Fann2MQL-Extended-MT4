@@ -1,1 +1,69 @@
+name: Build Fann2MQL for MT4 (Win32)
 
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win32:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Prepare build folders
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\artifacts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\obj\FANN" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\obj\Fann2MQL" | Out-Null
+
+      - name: Build FANN double precision dependency (Win32)
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:GITHUB_WORKSPACE 'FANN-2.2.0-Source\VS2010\fanndouble\fanndouble.vcxproj'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'FANN-2.2.0-Source\bin\'
+          msbuild $project /m /v:minimal /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 "/p:OutDir=$out" "/p:IntDir=$env:GITHUB_WORKSPACE\obj\FANN\"
+          if ($LASTEXITCODE -ne 0) { throw 'FANN x86 build failed.' }
+          if (!(Test-Path (Join-Path $out 'fanndouble.dll'))) { throw 'fanndouble.dll was not produced.' }
+          if (!(Test-Path (Join-Path $out 'fanndouble.lib'))) { throw 'fanndouble.lib was not produced.' }
+
+      - name: Build Fann2MQL wrapper (Win32)
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:GITHUB_WORKSPACE 'fann2mql-0.2.0\Fann2MQL\Fann2MQL.vcxproj'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'artifacts\'
+          msbuild $project /m /v:minimal /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 "/p:OutDir=$out" "/p:IntDir=$env:GITHUB_WORKSPACE\obj\Fann2MQL\"
+          if ($LASTEXITCODE -ne 0) { throw 'Fann2MQL x86 build failed.' }
+          if (!(Test-Path (Join-Path $out 'Fann2MQL.dll'))) { throw 'Fann2MQL.dll was not produced.' }
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'FANN-2.2.0-Source\bin\fanndouble.dll') $out -Force
+
+      - name: Verify x86 binaries and required export
+        shell: pwsh
+        run: |
+          $dll = Join-Path $env:GITHUB_WORKSPACE 'artifacts\Fann2MQL.dll'
+          $fann = Join-Path $env:GITHUB_WORKSPACE 'artifacts\fanndouble.dll'
+          $headers = (& dumpbin /headers $dll 2>&1 | Out-String)
+          if ($headers -notmatch '14C machine \(x86\)') { throw 'Fann2MQL.dll is not x86 (IMAGE_FILE_MACHINE_I386).' }
+          $fannHeaders = (& dumpbin /headers $fann 2>&1 | Out-String)
+          if ($fannHeaders -notmatch '14C machine \(x86\)') { throw 'fanndouble.dll is not x86.' }
+          $exports = (& dumpbin /exports $dll 2>&1 | Out-String)
+          if ($exports -notmatch 'f2M_create_standard_array') { throw 'Required export f2M_create_standard_array is missing.' }
+          if ($exports -notmatch 'f2M_create_standard') { throw 'Legacy export f2M_create_standard is missing.' }
+          Write-Host 'Verified: both DLLs are x86 and required exports are present.'
+
+      - name: Upload MT4 DLL artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fann2MQL-MT4-Win32-Release
+          path: artifacts/*.dll
+          if-no-files-found: error
+          retention-days: 30
