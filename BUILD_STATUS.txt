@@ -1,0 +1,26 @@
+Fann2MQL Extended - MT4 x86
+
+Completed in this source package:
+- Added f2M_create_standard_array to the C++ wrapper, header, DEF exports and MQL4 include.
+- Preserved the legacy f2M_create_standard entry point and restricted it to its actual four layer-size arguments.
+- Added bounds checking for the ANNMAX handle table.
+- Removed the TBB SDK dependency from the legacy parallel API; f2M_run_parallel and
+  f2M_train_parallel remain exported and now execute sequentially. Win32 thread APIs remain.
+- Updated Visual Studio project dependency paths to the supplied FANN 2.2.0 x86 import library.
+- Added an MT4 smoke-test Expert for 256-128-64-32-16-8-4 with four outputs.
+
+Not yet completed:
+- This environment does not contain Visual Studio/MSVC or a Windows linker, so the DLL has
+  NOT been compiled here.
+- The resulting DLL must be built with Visual Studio 2010, Release | Win32, then tested in MT4.
+- Copy Fann2MQL.dll and FANN-2.2.0-Source/bin/fanndouble.dll into MQL4/Libraries.
+
+TBB note:
+The supplied tbb.dll identifies itself as Intel TBB 2018.0. The original project expected
+an older TBB SDK layout. This package does not link TBB; legacy parallel-named functions are
+sequential compatibility implementations, avoiding a version-mismatched TBB dependency.
+
+GitHub Actions:
+- Added .github/workflows/build-mt4-x86.yml to build FANN double + Fann2MQL on a Windows 2022 GitHub runner using MSVC v143, Win32.
+- Workflow verifies x86 PE headers and required exports, then uploads both runtime DLLs as an artifact.
+- Workflow has not run yet; a GitHub repository push/connection is required to execute it.
