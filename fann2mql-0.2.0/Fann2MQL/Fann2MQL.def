@@ -1,5 +1,5 @@
 LIBRARY Fann2MQL.dll
- 
+
 EXPORTS
 f2M_create_standard
 f2M_create_standard_array
@@ -24,9 +24,9 @@ f2M_set_act_function_output
 f2M_train_on_file
 f2M_create_from_file
 f2M_save
+f2M_create_from_file_w
+f2M_save_w
 f2M_parallel_init
 f2M_parallel_deinit
 f2M_run_parallel
 f2M_train_parallel
-
-
