@@ -23,11 +23,37 @@
 #include "doublefann.h"
 #include "fann_internal.h"
 #include "windows.h"
+#include <string>
 #include "Fann2MQL.h"
 
+#define F2M_MAX_THREADS 64
 
+/* Convert the UTF-16 strings supplied by MQL4 to the ANSI paths expected by FANN. */
+static bool F2M_WidePathToAnsi(const wchar_t *wide_path, std::string &ansi_path)
+{
+    int required;
 
-#define F2M_MAX_THREADS	64
+    if (wide_path == NULL || wide_path[0] == L'\\0')
+        return false;
+
+    required = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS,
+                                   wide_path, -1, NULL, 0, NULL, NULL);
+    if (required <= 1)
+        return false;
+
+    ansi_path.resize((size_t)required);
+    if (WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS,
+                            wide_path, -1, &ansi_path[0], required,
+                            NULL, NULL) == 0)
+    {
+        ansi_path.clear();
+        return false;
+    }
+
+    /* std::string size includes the terminating null written by the API. */
+    ansi_path.resize((size_t)required - 1);
+    return true;
+}
 
 /* array of FANN network structures */
 struct fann *_fanns[ANNMAX];
@@ -41,471 +67,231 @@ int _ann=-1;
  *  l1num - number of neurons in 1st layer (inputs)
  *  l2num, l3num, l4num - number of neurons in hidden and output layers (depending on num_layers).
  * Returns:
- *	handler to ann, -1 on error
+ *  handler to ann, -1 on error
  */
 FANN2MQL_API int __stdcall f2M_create_standard(unsigned int num_layers, int l1num, int l2num, int l3num, int l4num)
 {
-	/* to many networks allocated */
-	if (_ann >= ANNMAX - 1) return (-1);
-
-	/* not accepting bogus arguments */
-	if (l1num < 1 || l2num < 1 || l3num < 1 || l4num < 1 ||
+    if (_ann >= ANNMAX - 1) return (-1);
+    if (l1num < 1 || l2num < 1 || l3num < 1 || l4num < 1 ||
         num_layers < 2 || num_layers > 4) return (-1);
 
-	/* allocate the handler for ann */
-	_ann++;		// XXX: rather simple allocation at the moment ;)
-
-	_fanns[_ann]=fann_create_standard(num_layers, l1num, l2num, l3num, l4num);
-	if (_fanns[_ann]==NULL) {
-		/* fann_create_standard returned an error */
-		_ann--;
-		return (-1);
-	} else {
-		/* initialize _outputs[] just in case... */
-		_outputs[_ann]=NULL;
-		return (_ann);
-	}
+    _ann++;
+    _fanns[_ann]=fann_create_standard(num_layers, l1num, l2num, l3num, l4num);
+    if (_fanns[_ann]==NULL) {
+        _ann--;
+        return (-1);
+    }
+    _outputs[_ann]=NULL;
+    return (_ann);
 }
 
-/* Creates a standard fully connected network using an array of layer sizes.
- *  num_layers: total number of layers, including input and output.
- *  layer_sizes: pointer to num_layers positive integers.
- * Returns a network handle, or -1 on error.
- */
 FANN2MQL_API int __stdcall f2M_create_standard_array(unsigned int num_layers, int *layer_sizes)
 {
-	unsigned int layers[64];
-	struct fann *new_ann;
-	unsigned int i;
+    unsigned int layers[64];
+    struct fann *new_ann;
+    unsigned int i;
 
-	/* Validate arguments before calling FANN. */
-	if (layer_sizes == NULL || num_layers < 2 || num_layers > 64) return (-1);
-	if (_ann >= ANNMAX - 1) return (-1);
+    if (layer_sizes == NULL || num_layers < 2 || num_layers > 64) return (-1);
+    if (_ann >= ANNMAX - 1) return (-1);
 
-	for (i = 0; i < num_layers; i++)
-	{
-		if (layer_sizes[i] < 1) return (-1);
-		layers[i] = (unsigned int)layer_sizes[i];
-	}
+    for (i = 0; i < num_layers; i++) {
+        if (layer_sizes[i] < 1) return (-1);
+        layers[i] = (unsigned int)layer_sizes[i];
+    }
 
-	new_ann = fann_create_standard_array(num_layers, layers);
-	if (new_ann == NULL) return (-1);
+    new_ann = fann_create_standard_array(num_layers, layers);
+    if (new_ann == NULL) return (-1);
 
-	_ann++;
-	_fanns[_ann] = new_ann;
-	_outputs[_ann] = NULL;
-	return (_ann);
+    _ann++;
+    _fanns[_ann] = new_ann;
+    _outputs[_ann] = NULL;
+    return (_ann);
 }
 
-/* Destroy fann network
- *  ann - network handler returned by f2M_create*
- * Returns:
- *  0 on success -1 on error
- * WARNING: the ann handlers cannot be reused if ann!=(_ann-1)
- * Other handlers are reusable only after the last ann is destroyed.
- */
 FANN2MQL_API int __stdcall f2M_destroy(int ann)
 {
-	int i, last_null=_ann-1;
-
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	/* destroy */
-	fann_destroy(_fanns[ann]);
-
-	/* clear the pointers */
-	_fanns[ann]=NULL;
-	_outputs[ann]=NULL;
-
-	/* let reuse the handlers if last */
-	if (ann==_ann) {
-		_ann--;
-
-		/* look if we can recover any more handlers */
-		for (i=_ann; i>-1; i--) {
-			if (_fanns[i]==NULL) {
-				_ann--;
-			} else {
-				break;
-			}
-		}
-	}
-
-	return 0;
-}
-
-/* Destroy all fann networks
- * Returns:
- *  0 on success -1 on error
- */
-FANN2MQL_API int __stdcall f2M_destroy_all_anns()
-{
-	int i;
-
-	for (i=0; i<_ann; i++) {
-		/* destroy */
-		if (_fanns[i]!=NULL) fann_destroy(_fanns[i]);
-		/* clear the pointers */
-		_fanns[i]=NULL;
-		_outputs[i]=NULL;
-	}
-	/* initialize anns counter */
-	_ann=-1;
-
-	return 0;
-}
-
-/* Run fann network
- *  ann - network handler returned by f2M_create*
- *  *input_vector - arrary of inputs
- * Returns:
- *  0 on success, negative value on error
- * Note:
- *  To obtain network output use f2M_get_output().
- *  Any existing output is overwritten
- */
-FANN2MQL_API int __stdcall f2M_run(int ann, double *input_vector)
-{
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -2;
-
-	/* the input vector is empty */
-	if (input_vector==NULL) return -3;
-
-	/* run and return */
-	_outputs[ann]=fann_run(_fanns[ann], input_vector);
-	if (_outputs[ann]==NULL) return -4;
-	return 0;
-}
-
-/* Return an output vector from a given network
- *  ann - network handler returned by f2M_create*
- *  output - output vector number, 0 means first output and so on...
- * Returns:
- *  value calculated by network, on error DOUBLE_ERROR is returned
- */
-FANN2MQL_API double __stdcall f2M_get_output(int ann, int output)
-{
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return DOUBLE_ERROR;
-	
-	/* this network has no output */
-	if (_outputs[ann]==NULL) return DOUBLE_ERROR;
-
-	/* this network has no such output vector */
-	if (output>=f2M_get_num_output(ann)) return DOUBLE_ERROR;
-
-	return _outputs[ann][output];
-
-}
-
-/* Give each connection a random weight between min_weight and max_weight
- *  ann - network handler returned by f2M_create*
- *  min_weight - minimum weight
- *  max_weight - maximum weight
- * Returns:
- *  0 on success, -1 on error
- */
-FANN2MQL_API int __stdcall f2M_randomize_weights(int ann, double min_weight, double max_weight)
-{
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	fann_randomize_weights(_fanns[ann], min_weight, max_weight);
-
-	return 0;
-}
-
-/* Returns the number of ann inputs
- *  ann - network handler returned by f2M_create*
- */
-FANN2MQL_API int __stdcall f2M_get_num_input(int ann)
-{
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-	
-	return fann_get_num_input(_fanns[ann]);
-}
-
-/* Returns the number of ann outputs
- *  ann - network handler returned by f2M_create*
- */
-FANN2MQL_API int __stdcall f2M_get_num_output(int ann)
-{
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-	
-	return fann_get_num_output(_fanns[ann]);
-}
-
-/* Train one iteration with a set of inputs, and a set of desired outputs.
- * This training is always incremental training, since only one pattern is presented.
- *  ann - network handler returned by f2M_create*
- *  *input_vector - arrary of inputs
- *  *output_vector - arrary of outputs
- * Returns:
- *  0 on success and -1 on error
- */
-FANN2MQL_API int __stdcall f2M_train(int ann, double *input_vector, double *output_vector)
-{
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	/* the input or output vector is empty */
-	if (input_vector==NULL || output_vector==NULL) return -1;
-
-	fann_train(_fanns[ann], input_vector, output_vector);
-	return (0);
-}
-
-/* Train one iteration with a set of inputs, and a set of desired outputs.
- * The trick is to call internal fann functions and avoid the call to fann_run() inside fann_train().
- *  ann - network handler returned by f2M_create*
- *  *input_vector - arrary of inputs // Not used; You need to make sure that fann_run() was called on this input before.
- *  *output_vector - arrary of outputs
- * Returns:
- *  0 on success and -1 on error
- */
-FANN2MQL_API int __stdcall f2M_train_fast(
-    int ann,
-    double *input_vector,
-    double *output_vector
-)
-{
-    if (ann < 0 || ann > _ann || _fanns[ann] == NULL)
-        return -1;
-
-    if (input_vector == NULL || output_vector == NULL)
-        return -1;
-
-    fann_train(_fanns[ann], input_vector, output_vector);
-
+    int i;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    fann_destroy(_fanns[ann]);
+    _fanns[ann]=NULL;
+    _outputs[ann]=NULL;
+    if (ann==_ann) {
+        _ann--;
+        for (i=_ann; i>-1; i--) {
+            if (_fanns[i]==NULL) _ann--;
+            else break;
+        }
+    }
     return 0;
 }
 
-/* Test with a set of inputs, and a set of desired outputs.
- * This operation updates the mean square error, but does not change the network in any way.
- *  ann - network handler returned by f2M_create*
- *  *input_vector - arrary of inputs
- *  *output_vector - arrary of outputs
- * Returns:
- *  0 on success, -1 on error
- * Note:
- *  To obtain network output use f2M_get_output()
- */
+FANN2MQL_API int __stdcall f2M_destroy_all_anns()
+{
+    int i;
+    for (i=0; i<=_ann; i++) {
+        if (_fanns[i]!=NULL) fann_destroy(_fanns[i]);
+        _fanns[i]=NULL;
+        _outputs[i]=NULL;
+    }
+    _ann=-1;
+    return 0;
+}
+
+FANN2MQL_API int __stdcall f2M_run(int ann, double *input_vector)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -2;
+    if (input_vector==NULL) return -3;
+    _outputs[ann]=fann_run(_fanns[ann], input_vector);
+    if (_outputs[ann]==NULL) return -4;
+    return 0;
+}
+
+FANN2MQL_API double __stdcall f2M_get_output(int ann, int output)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return DOUBLE_ERROR;
+    if (_outputs[ann]==NULL) return DOUBLE_ERROR;
+    if (output<0 || output>=f2M_get_num_output(ann)) return DOUBLE_ERROR;
+    return _outputs[ann][output];
+}
+
+FANN2MQL_API int __stdcall f2M_randomize_weights(int ann, double min_weight, double max_weight)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    fann_randomize_weights(_fanns[ann], min_weight, max_weight);
+    return 0;
+}
+
+FANN2MQL_API int __stdcall f2M_get_num_input(int ann)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    return fann_get_num_input(_fanns[ann]);
+}
+
+FANN2MQL_API int __stdcall f2M_get_num_output(int ann)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    return fann_get_num_output(_fanns[ann]);
+}
+
+FANN2MQL_API int __stdcall f2M_train(int ann, double *input_vector, double *output_vector)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    if (input_vector==NULL || output_vector==NULL) return -1;
+    fann_train(_fanns[ann], input_vector, output_vector);
+    return 0;
+}
+
+FANN2MQL_API int __stdcall f2M_train_fast(int ann, double *input_vector, double *output_vector)
+{
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
+    if (input_vector==NULL || output_vector==NULL) return -1;
+    fann_train(_fanns[ann], input_vector, output_vector);
+    return 0;
+}
+
 FANN2MQL_API int __stdcall f2M_test(int ann, double *input_vector, double *output_vector)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
-
-	/* the input or output vector is empty */
-	if (input_vector==NULL || output_vector==NULL) return -1;
-
-	/* run and return */
-	_outputs[ann]=fann_test(_fanns[ann], input_vector,output_vector);
-	if (_outputs[ann]==NULL) return -1;
-	return 0;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
+    if (input_vector==NULL || output_vector==NULL) return -1;
+    _outputs[ann]=fann_test(_fanns[ann], input_vector, output_vector);
+    if (_outputs[ann]==NULL) return -1;
+    return 0;
 }
 
-/* Return mean square error of the network
- *  ann - network handler returned by f2M_create*
- * Returns:
- *  MSE or -1 on error
- */
 FANN2MQL_API double __stdcall f2M_get_MSE(int ann)
 {
-	double mse;
-
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	mse=(double) fann_get_MSE(_fanns[ann]);
-
-	return mse;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    return (double)fann_get_MSE(_fanns[ann]);
 }
 
-/* Returns number of fail bits; means the number of output neurons which differ more than the bit fail limit
- * (see f2M_get_bit_fail_limit, f2M_set_bit_fail_limit).  The bits are counted in all of the training data,
- * so this number can be higher than the number of training data.
- * This value is reset by fann_reset_MSE and updated by all the same functions which also updates
- * the MSE value (e.g.  f2M_test_data, f2M_train_epoch)
- *
- */
 FANN2MQL_API int __stdcall f2M_get_bit_fail(int ann)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	return (fann_get_bit_fail(_fanns[ann]));
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    return fann_get_bit_fail(_fanns[ann]);
 }
 
-/* Reset mean square error of the network
- *  ann - network handler returned by f2M_create*
- * Returns:
- *  0 or <0 on error
- */
 FANN2MQL_API int __stdcall f2M_reset_MSE(int ann)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	fann_reset_MSE(_fanns[ann]);
-
-	return 0;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    fann_reset_MSE(_fanns[ann]);
+    return 0;
 }
 
-/* Returns the training algorithm. This training algorithm is used by f2m_Train_on_file.
- * The default training algorithm is FANN_TRAIN_RPROP.
- * Returns:
- *  0 or <0 on error
- */
 FANN2MQL_API int __stdcall f2M_get_training_algorithm(int ann)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-	
-	return (fann_get_training_algorithm(_fanns[ann]));
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    return (fann_get_training_algorithm(_fanns[ann]));
 }
 
-/* Set the training algorithm.
- * Returns:
- *  0 or <0 on error
- */
-FANN2MQL_API int __stdcall f2M_set_training_algorithm(int ann, int training_alorithm)
+FANN2MQL_API int __stdcall f2M_set_training_algorithm(int ann, int training_algorithm)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-	
-	fann_set_training_algorithm(_fanns[ann], (fann_train_enum) training_alorithm);
-
-	return (0);
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    fann_set_training_algorithm(_fanns[ann], (fann_train_enum)training_algorithm);
+    return 0;
 }
 
-
-/* Set the activation function for all the neurons in the layer number layer, counting the input layer as layer 0.
- * It is not possible to set activation functions for the neurons in the input layer.
- *  ann - network handler returned by f2M_create*
- *  activation_function - activation function
- *  layer - layer number
- * Returns:
- *  0 on success, -1 on error
- */
 FANN2MQL_API int __stdcall f2M_set_act_function_layer(int ann, int activation_function, int layer)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
-
-	fann_set_activation_function_layer(_fanns[ann],(fann_activationfunc_enum)activation_function, layer);
-
-	return 0;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
+    fann_set_activation_function_layer(_fanns[ann], (fann_activationfunc_enum)activation_function, layer);
+    return 0;
 }
 
-/* Set the activation function for all of the hidden layers.
- *  ann - network handler returned by f2M_create*
- *  activation_function - activation function
- * Returns:
- *  0 on success, -1 on error
- */
 FANN2MQL_API int __stdcall f2M_set_act_function_hidden(int ann, int activation_function)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
-
-	fann_set_activation_function_hidden(_fanns[ann],(fann_activationfunc_enum)activation_function);
-
-	return 0;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
+    fann_set_activation_function_hidden(_fanns[ann], (fann_activationfunc_enum)activation_function);
+    return 0;
 }
 
-/* Set the activation function for the output layer.
- *  ann - network handler returned by f2M_create*
- *  activation_function - activation function
- * Returns:
- *  0 on success, -1 on error
- */
 FANN2MQL_API int __stdcall f2M_set_act_function_output(int ann, int activation_function)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
-
-	fann_set_activation_function_output(_fanns[ann],(fann_activationfunc_enum)activation_function);
-
-	return 0;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;
+    fann_set_activation_function_output(_fanns[ann], (fann_activationfunc_enum)activation_function);
+    return 0;
 }
-
-/* Trains on a data from file, for a period of time.
- * This training uses the training algorithm chosen by 
- * f2M_set_training_algorithm, and the parameters set for these training algorithms.
- *  ann - network handler returned by f2M_create*
- *  filename - filename of data file
- *  max_epochs - The maximum number of epochs the training should continue
- *  desired_error - The desired f2M_get_MSE or f2M_get_bit_fail, depending on which stop function
- *  is chosen by fann_set_train_stop_function.
- * Returns:
- *  0 on success and <0 on error
- */
 
 FANN2MQL_API int __stdcall f2M_train_on_file(int ann, char *filename, unsigned int max_epoch, float desired_error)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	fann_train_on_file(_fanns[ann], filename, max_epoch, 0, desired_error);
-	return (0);
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    if (filename == NULL) return (-1);
+    fann_train_on_file(_fanns[ann], filename, max_epoch, 0, desired_error);
+    return 0;
 }
 
-/* Load fann ann from file
- *	path - path to .net file
- * Returns:
- *	handler to ann, -1 on error
- */
+/* Legacy ANSI entry point retained for binary compatibility. */
 FANN2MQL_API int __stdcall f2M_create_from_file(char *path)
-{	
-	/* too many networks allocated */
-	if (_ann>=ANNMAX) return (-1);
-	
-	/* allocate the handler for ann */
-	_ann++;		// XXX: rather simple allocation at the moment ;)
-
-	_fanns[_ann]=fann_create_from_file(path);
-	if (_fanns[_ann]==NULL) {
-		/* fann_create_from_file returned an error */
-		_ann--;
-		return (-1);
-	} else {
-		/* initialize _outputs[] just in case... */
-		_outputs[_ann]=NULL;
-		return (_ann);
-	}
+{
+    if (path == NULL || _ann >= ANNMAX - 1) return (-1);
+    _ann++;
+    _fanns[_ann]=fann_create_from_file(path);
+    if (_fanns[_ann]==NULL) {
+        _ann--;
+        return (-1);
+    }
+    _outputs[_ann]=NULL;
+    return (_ann);
 }
 
-/* Save the entire network to a configuration file.
- *  ann - network handler returned by f2M_create*
- * Returns:
- *  0 on success and -1 on failure
- */
+/* Legacy ANSI entry point retained for binary compatibility. */
 FANN2MQL_API int __stdcall f2M_save(int ann, char *path)
 {
-	/* this network is not allocated */
-	if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
-
-	return fann_save(_fanns[ann], path);
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL || path==NULL) return (-1);
+    return fann_save(_fanns[ann], path);
 }
 
-#if 0
-// This is an example of an exported variable
-FANN2MQL_API int nFann2MQL=0;
-
-// This is an example of an exported function.
-FANN2MQL_API int fnFann2MQL(void)
+/* Unicode entry points for MQL4 string arguments. */
+FANN2MQL_API int __stdcall f2M_create_from_file_w(const wchar_t *wide_path)
 {
-	return 42;
+    std::string ansi_path;
+    if (!F2M_WidePathToAnsi(wide_path, ansi_path)) return (-1);
+    return f2M_create_from_file(&ansi_path[0]);
 }
 
-// This is the constructor of a class that has been exported.
-// see Fann2MQL.h for the class definition
-CFann2MQL::CFann2MQL()
+FANN2MQL_API int __stdcall f2M_save_w(int ann, const wchar_t *wide_path)
 {
-	return;
+    std::string ansi_path;
+    if (ann<0 || ann>_ann || _fanns[ann]==NULL) return (-1);
+    if (!F2M_WidePathToAnsi(wide_path, ansi_path)) return (-1);
+    return fann_save(_fanns[ann], ansi_path.c_str());
 }
-#endif
