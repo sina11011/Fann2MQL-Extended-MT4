@@ -4,6 +4,7 @@
 #property description "Binary Opportunity System - Silent NO OPPORTUNITY gating (BinaryModel compatibility)"
 
 #include <BinaryModel.mqh>
+#include <BinaryFeatureEngine.mqh>
 
 //====================================================================
 // Inputs
