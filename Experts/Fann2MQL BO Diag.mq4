@@ -1,41 +1,51 @@
+
 #property strict
-#property version   "2.10"
-#property description "Binary Opportunity System DIAGNOSTIC: staged logging and DLL-call tracing"
+#property version   "2.22"
+#property description "Binary Opportunity System - Trigger Locking and Deferred Auto Scheduler"
 
 #include <BinaryModel.mqh>
 
 //====================================================================
 // Inputs
 //====================================================================
-input int    AutoRunEveryNBars       = 0;       // 0=disable automatic analysis
-input bool   AutoTriggerInitiallyOn = true;
-input double MinCallConfidence       = 70.0;
-input double MinPutConfidence        = 70.0;
+input int    AutoRunEveryNBars        = 0;       // 0=disabled; N=every N closed M1 bars
+input bool   AutoTriggerInitiallyOn  = true;
 
-input int    MaxInitialSamples       = 10000;
-input int    InitialEpochs           = 120;
-input double DesiredTrainingMSE      = 0.002;
-input double MinFavorablePoints      = 1.5;
+input double MinCallConfidence        = 70.0;
+input double MinPutConfidence         = 70.0;
 
-input int    ReplayCapacity          = 256;
-input int    OnlineReplayEpochs      = 2;
+input int    MaxInitialSamples        = 10000;
+input int    InitialEpochs            = 120;
+input double DesiredTrainingMSE       = 0.002;
+input double MinFavorablePoints       = 1.5;
 
-input bool   EnableAlerts            = true;
-input bool   EnablePushNotifications = false;
-input bool   LogSignalResults        = true;
+input int    ReplayCapacity           = 256;
+input int    OnlineReplayEpochs       = 2;
+
+input bool   EnableAlerts             = true;
+input bool   EnablePushNotifications  = false;
+input bool   LogSignalResults         = true;
 
 //====================================================================
 // Constants and global state
 //====================================================================
 #define BOS_INPUTS  256
 #define BOS_OUTPUTS 4
+#define BOS_PENDING_MAGIC 1112493873
 
 int      g_ann = -1;
+
 bool     g_autoEnabled = false;
-datetime g_lastChartBar = 0;
+bool     g_initialTrainingComplete = false;
+bool     g_onlineTraining = false;
+bool     g_trainingInProgress = false;
+bool     g_inferenceRunning = false;
+
+datetime g_lastM1BarOpen = 0;
+datetime g_nextAutoDue = 0;
+
 datetime g_lastCallSignalTime = 0;
-datetime g_lastPutSignalTime = 0;
-int      g_barsSinceAutoRun = 0;
+datetime g_lastPutSignalTime  = 0;
 
 string   g_symbolKey = "";
 string   g_modelFile = "";
@@ -44,75 +54,43 @@ string   g_validFile = "";
 string   g_replayFile = "";
 string   g_replayStateFile = "";
 string   g_pendingPrefix = "";
-string   g_logFile         = "";   // Symbol-specific diagnostic log filename
+string   g_logFile = "";
 
-string   BOS_AUTO_BUTTON = "BOS_AUTO_TRIGGER";
-string   BOS_RUN_BUTTON  = "BOS_RUN_NOW";
+string BOS_AUTO_BUTTON = "BOS_AUTO_TRIGGER";
+string BOS_RUN_BUTTON  = "BOS_RUN_NOW";
 
 //====================================================================
 // Symbol-specific file naming
-// Simple symbols retain the exact requested pattern:
-// B.O.Model_EURUSD.net
-// Invalid filename characters are encoded to avoid collisions.
 //====================================================================
 string BOS_SymbolToken(string symbol)
 {
    string out = "";
+
    for(int i=0; i<StringLen(symbol); i++)
    {
       int c = StringGetCharacter(symbol,i);
-      bool safe = ((c>=48 && c<=57) || (c>=65 && c<=90) ||
-                   (c>=97 && c<=122) || c==46 || c==95 || c==45);
+
+      bool safe = ((c>=48 && c<=57) ||
+                   (c>=65 && c<=90) ||
+                   (c>=97 && c<=122) ||
+                   c==46 || c==95 || c==45);
+
       if(safe)
          out += StringSubstr(symbol,i,1);
       else
          out += StringFormat("~%02X",c);
    }
-   if(StringLen(out)==0) out="UNKNOWN";
+
+   if(StringLen(out)==0)
+      out="UNKNOWN";
+
    return out;
 }
 
 string BOS_DataPath(string fileName)
 {
-   return TerminalInfoString(TERMINAL_DATA_PATH)+"\\MQL4\\Files\\"+fileName;
-}
-
-//====================================================================
-// Diagnostic logging
-// Every important stage is written and flushed before risky DLL calls.
-// Log file: MQL4\\Files\\B.O.Diagnostic_<SYMBOL>.log
-//====================================================================
-void BOS_Log(string message)
-{
-   string line=TimeToString(TimeCurrent(),TIME_DATE|TIME_SECONDS)+
-               " | "+Symbol()+" | "+message+"\r\n";
-   Print("[BOS-DIAG] ",message);
-
-   int h=FileOpen(g_logFile,FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI);
-   if(h==INVALID_HANDLE)
-      h=FileOpen(g_logFile,FILE_WRITE|FILE_TXT|FILE_ANSI);
-
-   if(h==INVALID_HANDLE)
-   {
-      Print("[BOS-DIAG] LOG FILE ERROR: ",GetLastError(),
-            " | file=",g_logFile);
-      return;
-   }
-
-   FileSeek(h,0,SEEK_END);
-   FileWriteString(h,line);
-   FileFlush(h);
-   FileClose(h);
-}
-
-void BOS_LogCall(string stage)
-{
-   BOS_Log("BEFORE DLL: "+stage);
-}
-
-void BOS_LogReturn(string stage,int result)
-{
-   BOS_Log("AFTER DLL: "+stage+" | result="+IntegerToString(result));
+   return TerminalInfoString(TERMINAL_DATA_PATH)+
+          "\\MQL4\\Files\\"+fileName;
 }
 
 void BOS_InitFileNames()
@@ -129,8 +107,48 @@ void BOS_InitFileNames()
 
 string BOS_PendingFile(datetime signalTime,bool isCall)
 {
-   return g_pendingPrefix+IntegerToString((int)signalTime)+
+   return g_pendingPrefix+
+          IntegerToString((int)signalTime)+
           (isCall?"_C.bin":"_P.bin");
+}
+
+//====================================================================
+// Logging
+//====================================================================
+void BOS_Log(string message)
+{
+   string line=TimeToString(TimeCurrent(),TIME_DATE|TIME_SECONDS)+
+               " | "+Symbol()+" | "+message+"\r\n";
+
+   Print("[BOS] ",message);
+
+   int h=FileOpen(g_logFile,
+                  FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI);
+
+   if(h==INVALID_HANDLE)
+      h=FileOpen(g_logFile,FILE_WRITE|FILE_TXT|FILE_ANSI);
+
+   if(h==INVALID_HANDLE)
+   {
+      Print("[BOS] Log file error: ",GetLastError());
+      return;
+   }
+
+   FileSeek(h,0,SEEK_END);
+   FileWriteString(h,line);
+   FileFlush(h);
+   FileClose(h);
+}
+
+void BOS_LogCall(string stage)
+{
+   BOS_Log("BEFORE DLL: "+stage);
+}
+
+void BOS_LogReturn(string stage,int result)
+{
+   BOS_Log("AFTER DLL: "+stage+
+           " | result="+IntegerToString(result));
 }
 
 //====================================================================
@@ -139,26 +157,71 @@ string BOS_PendingFile(datetime signalTime,bool isCall)
 void BOS_Notify(string message)
 {
    Print(message);
-   if(EnableAlerts) Alert(message);
-   if(EnablePushNotifications) SendNotification(message);
+
+   if(EnableAlerts)
+      Alert(message);
+
+   if(EnablePushNotifications)
+      SendNotification(message);
 }
 
 void BOS_UpdateAutoButton()
 {
-   if(ObjectFind(0,BOS_AUTO_BUTTON)<0) return;
-   string caption = "Auto Trig";
-   ObjectSetString(0,BOS_AUTO_BUTTON,OBJPROP_TEXT,caption);
+   if(ObjectFind(0,BOS_AUTO_BUTTON)<0)
+      return;
+
+   bool initialBusy=(!g_initialTrainingComplete);
+
+   ObjectSetString(0,BOS_AUTO_BUTTON,OBJPROP_TEXT,
+                   initialBusy ? "Auto (Init...)" : "Auto Trig");
+
+   // Auto remains enabled during inference/online training. A due event is
+   // deferred by the scheduler, subject to the configured grace window.
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_BGCOLOR,
+                    initialBusy ? clrDimGray :
                     (g_autoEnabled ? clrDarkGreen : clrDimGray));
+   ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_SELECTABLE,!initialBusy);
+   ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_STATE,false);
+
+   ChartRedraw(0);
+}
+
+void BOS_UpdateManualButton()
+{
+   if(ObjectFind(0,BOS_RUN_BUTTON)<0)
+      return;
+
+   bool locked=(!g_initialTrainingComplete ||
+                g_trainingInProgress ||
+                g_onlineTraining ||
+                g_inferenceRunning);
+
+   string label="Man Trig";
+   if(!g_initialTrainingComplete)
+      label="Init...";
+   else if(g_trainingInProgress || g_onlineTraining)
+      label="Training...";
+   else if(g_inferenceRunning)
+      label="Analyzing...";
+
+   ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_BGCOLOR,
+                    locked ? clrDimGray : clrSteelBlue);
+   ObjectSetString(0,BOS_RUN_BUTTON,OBJPROP_TEXT,label);
+   ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_SELECTABLE,!locked);
+   ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_STATE,false);
    ChartRedraw(0);
 }
 
 void BOS_CreateButtons()
 {
-   if(ObjectFind(0,BOS_AUTO_BUTTON)>=0) ObjectDelete(0,BOS_AUTO_BUTTON);
-   if(ObjectFind(0,BOS_RUN_BUTTON)>=0)  ObjectDelete(0,BOS_RUN_BUTTON);
+   if(ObjectFind(0,BOS_AUTO_BUTTON)>=0)
+      ObjectDelete(0,BOS_AUTO_BUTTON);
+
+   if(ObjectFind(0,BOS_RUN_BUTTON)>=0)
+      ObjectDelete(0,BOS_RUN_BUTTON);
 
    ObjectCreate(0,BOS_AUTO_BUTTON,OBJ_BUTTON,0,0,0);
+
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_CORNER,CORNER_LEFT_UPPER);
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_XDISTANCE,10);
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_YDISTANCE,20);
@@ -166,19 +229,20 @@ void BOS_CreateButtons()
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_YSIZE,24);
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_COLOR,clrWhite);
    ObjectSetInteger(0,BOS_AUTO_BUTTON,OBJPROP_FONTSIZE,8);
+
    BOS_UpdateAutoButton();
 
    ObjectCreate(0,BOS_RUN_BUTTON,OBJ_BUTTON,0,0,0);
+
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_CORNER,CORNER_LEFT_UPPER);
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_XDISTANCE,165);
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_YDISTANCE,20);
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_XSIZE,125);
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_YSIZE,24);
-   ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_BGCOLOR,clrSteelBlue);
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_COLOR,clrWhite);
    ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_FONTSIZE,8);
-   ObjectSetString(0,BOS_RUN_BUTTON,OBJPROP_TEXT,"Man Trig");
-   ChartRedraw(0);
+
+   BOS_UpdateManualButton();
 }
 
 //====================================================================
@@ -192,36 +256,48 @@ string BOS_Number(double value)
 void BOS_WriteVectorLine(int handle,double &values[])
 {
    string line="";
+
    for(int i=0;i<ArraySize(values);i++)
    {
-      if(i>0) line+=" ";
+      if(i>0)
+         line+=" ";
+
       line+=BOS_Number(values[i]);
    }
+
    FileWriteString(handle,line+"\r\n");
 }
 
 void BOS_BuildTargets(string symbol,int shift,double &target[])
 {
    ArrayResize(target,BOS_OUTPUTS);
+
    double entry=iClose(symbol,PERIOD_M1,shift);
+
    double bestCall=-1.0e100;
    double bestPut=-1.0e100;
+
    int callExpiry=3;
    int putExpiry=3;
 
-   for(int minutes=3; minutes<=30; minutes++)
+   for(int minutes=3;minutes<=30;minutes++)
    {
       int futureShift=shift-minutes;
+
       double future=iClose(symbol,PERIOD_M1,futureShift);
-      if(future<=0.0) continue;
+
+      if(future<=0.0)
+         continue;
 
       double callMove=future-entry;
       double putMove=entry-future;
+
       if(callMove>bestCall)
       {
          bestCall=callMove;
          callExpiry=minutes;
       }
+
       if(putMove>bestPut)
       {
          bestPut=putMove;
@@ -229,434 +305,762 @@ void BOS_BuildTargets(string symbol,int shift,double &target[])
       }
    }
 
-   double minMove=MinFavorablePoints*MarketInfo(symbol,MODE_POINT);
+   double minMove=MinFavorablePoints*
+                  MarketInfo(symbol,MODE_POINT);
+
    target[0]=BM_ExpiryTarget(callExpiry);
    target[1]=(bestCall>=minMove ? 1.0 : 0.0);
    target[2]=BM_ExpiryTarget(putExpiry);
    target[3]=(bestPut>=minMove ? 1.0 : 0.0);
 }
 
-int BOS_CountValidSamples(string symbol,int firstShift,int lastShift)
+int BOS_CountValidSamples(string symbol,
+                          int firstShift,
+                          int lastShift)
 {
    int valid=0;
+
    double features[];
-   for(int shift=lastShift; shift>=firstShift; shift--)
+
+   for(int shift=lastShift;shift>=firstShift;shift--)
+   {
       if(BF_GetFeatures(symbol,shift,features)==BOS_INPUTS)
          valid++;
+   }
+
    return valid;
 }
 
-bool BOS_CreateDatasets(string symbol,int firstShift,int lastShift,int total)
+bool BOS_CreateDatasets(string symbol,
+                        int firstShift,
+                        int lastShift,
+                        int total)
 {
    int trainCount=(int)MathFloor(total*0.80);
    int validCount=total-trainCount;
 
-   BOS_Log("Opening dataset files. train="+g_trainFile+
-           " validation="+g_validFile);
-   ResetLastError();
-   int hTrain=FileOpen(g_trainFile,FILE_WRITE|FILE_TXT|FILE_ANSI);
-   int hValid=FileOpen(g_validFile,FILE_WRITE|FILE_TXT|FILE_ANSI);
+   int hTrain=FileOpen(g_trainFile,
+                       FILE_WRITE|FILE_TXT|FILE_ANSI);
+
+   int hValid=FileOpen(g_validFile,
+                       FILE_WRITE|FILE_TXT|FILE_ANSI);
+
    if(hTrain==INVALID_HANDLE || hValid==INVALID_HANDLE)
    {
-      if(hTrain!=INVALID_HANDLE) FileClose(hTrain);
-      if(hValid!=INVALID_HANDLE) FileClose(hValid);
-      Print("Cannot create training datasets. Error=",GetLastError());
+      if(hTrain!=INVALID_HANDLE)
+         FileClose(hTrain);
+
+      if(hValid!=INVALID_HANDLE)
+         FileClose(hValid);
+
+      BOS_Log("Cannot create initial datasets.");
       return false;
    }
 
-   FileWriteString(hTrain,IntegerToString(trainCount)+" 256 4\r\n");
-   FileWriteString(hValid,IntegerToString(validCount)+" 256 4\r\n");
+   FileWriteString(hTrain,
+                   IntegerToString(trainCount)+" 256 4\r\n");
+
+   FileWriteString(hValid,
+                   IntegerToString(validCount)+" 256 4\r\n");
 
    int index=0;
+
    double features[];
    double targets[];
-   for(int shift=lastShift; shift>=firstShift; shift--)
+
+   for(int shift=lastShift;shift>=firstShift;shift--)
    {
-      if(BF_GetFeatures(symbol,shift,features)!=BOS_INPUTS) continue;
+      if(BF_GetFeatures(symbol,shift,features)!=BOS_INPUTS)
+         continue;
+
       BOS_BuildTargets(symbol,shift,targets);
 
       int handle=(index<trainCount ? hTrain : hValid);
+
       BOS_WriteVectorLine(handle,features);
       BOS_WriteVectorLine(handle,targets);
+
       index++;
    }
 
    FileFlush(hTrain);
    FileFlush(hValid);
+
    FileClose(hTrain);
    FileClose(hValid);
-   BOS_Log("Dataset writing completed. rows="+IntegerToString(index)+
-           " expected="+IntegerToString(total));
 
-   if(index!=total)
-   {
-      Print("Dataset count mismatch. Expected=",total," actual=",index);
-      return false;
-   }
-   return true;
+   BOS_Log("Initial dataset rows="+IntegerToString(index));
+
+   return (index==total);
 }
 
 bool BOS_ValidateModel(int ann,int expectedCount)
 {
-   int h=FileOpen(g_validFile,FILE_READ|FILE_TXT|FILE_ANSI);
-   if(h==INVALID_HANDLE)
-   {
-      Print("Cannot open validation dataset. Error=",GetLastError());
-      return false;
-   }
+   int h=FileOpen(g_validFile,
+                  FILE_READ|FILE_TXT|FILE_ANSI);
 
-   // FANN text format header: sample count, input count, output count.
+   if(h==INVALID_HANDLE)
+      return false;
+
    FileReadNumber(h);
    FileReadNumber(h);
    FileReadNumber(h);
 
    double x[256];
    double y[4];
+
    for(int n=0;n<expectedCount;n++)
    {
-      for(int i=0;i<BOS_INPUTS;i++) x[i]=FileReadNumber(h);
-      for(int j=0;j<BOS_OUTPUTS;j++) y[j]=FileReadNumber(h);
+      for(int i=0;i<BOS_INPUTS;i++)
+         x[i]=FileReadNumber(h);
 
-      BOS_LogCall("f2M_test validation sample "+IntegerToString(n));
-      int testResult=f2M_test(ann,x,y);
-      BOS_LogReturn("f2M_test validation sample "+IntegerToString(n),testResult);
-      if(testResult!=0)
+      for(int j=0;j<BOS_OUTPUTS;j++)
+         y[j]=FileReadNumber(h);
+
+      int result=f2M_test(ann,x,y);
+
+      if(result!=0)
       {
          FileClose(h);
-         BOS_Log("Validation test failed at sample "+IntegerToString(n));
          return false;
       }
    }
+
    FileClose(h);
 
-   BOS_LogCall("f2M_get_MSE after validation");
    double mse=f2M_get_MSE(ann);
-   BOS_Log("AFTER DLL: f2M_get_MSE | value="+DoubleToString(mse,10));
-   Print("Initial validation MSE = ",DoubleToString(mse,8));
+
+   Print("Initial validation MSE = ",
+         DoubleToString(mse,8));
+
    return (MathIsValidNumber(mse) && mse>=0.0);
 }
 
+//====================================================================
+// Initial training
+//====================================================================
 bool BOS_TrainInitialModel()
 {
    string symbol=Symbol();
+
    int m1Bars=iBars(symbol,PERIOD_M1);
    int m30Bars=iBars(symbol,PERIOD_M30);
 
    if(m1Bars<200 || m30Bars<130)
    {
-      BOS_Log("Insufficient history. M1 bars="+IntegerToString(m1Bars)+
-              " M30 bars="+IntegerToString(m30Bars));
-      Print("Insufficient history. Load M1 and M30 history before training.");
+      BOS_Log("Insufficient M1/M30 history.");
       return false;
    }
 
    int lastShift=MathMin(m1Bars-100,(m30Bars-110)*30);
+
    lastShift=MathMin(lastShift,30+MaxInitialSamples);
+
    int firstShift=31;
 
    if(lastShift<firstShift+100)
-   {
-      BOS_Log("Not enough historical bars for dataset. lastShift="+
-              IntegerToString(lastShift));
-      Print("Not enough historical bars for the 256-feature dataset.");
       return false;
-   }
 
-   BOS_Log("Initial training: counting valid historical samples. M1 bars="+
-           IntegerToString(m1Bars)+" M30 bars="+IntegerToString(m30Bars)+
-           " firstShift="+IntegerToString(firstShift)+
-           " lastShift="+IntegerToString(lastShift));
-   int total=BOS_CountValidSamples(symbol,firstShift,lastShift);
-   BOS_Log("Feature counting completed. Valid samples="+IntegerToString(total));
+   BOS_Log("Counting initial historical samples.");
+
+   int total=BOS_CountValidSamples(symbol,
+                                   firstShift,
+                                   lastShift);
+
+   BOS_Log("Valid initial samples="+IntegerToString(total));
+
    if(total<500)
-   {
-      BOS_Log("Too few valid samples: "+IntegerToString(total)+
-              ". At least 500 required.");
-      Print("Too few valid samples: ",total,". At least 500 required.");
       return false;
-   }
-   Print("Valid historical samples: ",total);
 
-   BOS_Log("Creating training/validation datasets.");
-   if(!BOS_CreateDatasets(symbol,firstShift,lastShift,total))
-   {
-      BOS_Log("Dataset creation FAILED. Error="+IntegerToString(GetLastError()));
+   if(!BOS_CreateDatasets(symbol,
+                          firstShift,
+                          lastShift,
+                          total))
       return false;
-   }
-   BOS_Log("Datasets created: "+g_trainFile+" and "+g_validFile);
 
    int trainCount=(int)MathFloor(total*0.80);
    int validCount=total-trainCount;
-   BOS_LogCall("BM_Create / FANN network creation");
-   int ann=BM_Create();
-   BOS_Log("AFTER DLL: BM_Create | ann="+IntegerToString(ann));
-   if(ann<0)
-   {
-      BOS_Log("FANN network creation FAILED.");
-      return false;
-   }
 
-   BOS_LogCall("f2M_reset_MSE before initial training");
+   BOS_LogCall("BM_Create");
+
+   int ann=BM_Create();
+
+   if(ann<0)
+      return false;
+
    int resetResult=f2M_reset_MSE(ann);
-   BOS_LogReturn("f2M_reset_MSE before initial training",resetResult);
+
    string trainPath=BOS_DataPath(g_trainFile);
-   BOS_Log("Training file path="+trainPath+
-           " | epochs="+IntegerToString(InitialEpochs));
-   BOS_LogCall("f2M_train_on_file_string");
+
+   BOS_Log("Starting initial FANN training.");
+
    int trainResult=f2M_train_on_file_string(
-      ann,trainPath,InitialEpochs,(float)DesiredTrainingMSE);
-   BOS_LogReturn("f2M_train_on_file_string",trainResult);
+      ann,
+      trainPath,
+      InitialEpochs,
+      (float)DesiredTrainingMSE);
+
+   BOS_LogReturn("Initial training",trainResult);
 
    if(trainResult!=0)
    {
-      Print("FANN train_on_file failed: ",trainResult);
       f2M_destroy(ann);
       return false;
    }
 
-   BOS_LogCall("f2M_get_MSE after initial training");
    double trainMSE=f2M_get_MSE(ann);
-   BOS_Log("AFTER DLL: f2M_get_MSE | value="+DoubleToString(trainMSE,10));
-   Print("Initial training completed. Samples=",trainCount,
+
+   Print("Initial training completed. Samples=",
+         trainCount,
          " Epochs=",InitialEpochs,
          " MSE=",DoubleToString(trainMSE,8));
 
-   BOS_LogCall("f2M_reset_MSE before validation");
-   resetResult=f2M_reset_MSE(ann);
-   BOS_LogReturn("f2M_reset_MSE before validation",resetResult);
-   BOS_Log("Starting validation. Samples="+IntegerToString(validCount));
+   f2M_reset_MSE(ann);
+
    if(!BOS_ValidateModel(ann,validCount))
    {
-      Print("Validation failed. Model was not saved.");
+      BOS_Log("Initial model validation failed.");
       f2M_destroy(ann);
       return false;
    }
 
    string modelPath=BOS_DataPath(g_modelFile);
-   BOS_LogCall("BM_Save initial trained model");
-   bool saveResult=BM_Save(ann,modelPath);
-   BOS_Log("AFTER DLL: BM_Save | result="+(saveResult?"true":"false"));
-   if(!saveResult)
+
+   bool saved=BM_Save(ann,modelPath);
+
+   if(!saved)
    {
-      Print("Could not save model: ",modelPath,
-            " error=",GetLastError());
+      BOS_Log("Initial model save failed.");
       f2M_destroy(ann);
       return false;
    }
 
-   Print("INITIAL TRAINING FINISHED. Model saved: ",g_modelFile);
-   g_ann=ann; // Keep the trained network in memory.
+   g_ann=ann;
+
+   BOS_Log("Initial training completed and model saved.");
+
    return true;
 }
 
 //====================================================================
-// Model initialization. This is the ONLY place where model-file
-// existence/loading is checked. No periodic file check is performed.
+// Model initialization
+// Model file is checked ONLY once, in OnInit.
 //====================================================================
 bool BOS_EnsureModel()
 {
    string modelPath=BOS_DataPath(g_modelFile);
 
-   // IMPORTANT: Do not call the DLL loader when the model file is absent.
-   // This check happens only once, during OnInit, as required.
-   ResetLastError();
    bool modelExists=FileIsExist(g_modelFile);
-   BOS_Log("Startup model check (the only model-file check): exists="+
-           (modelExists?"true":"false")+" | path="+modelPath);
+
+   BOS_Log("Startup model existence="+
+           (modelExists?"true":"false"));
 
    if(modelExists)
    {
-      BOS_LogCall("BM_Load existing model");
       g_ann=BM_Load(modelPath);
-      BOS_Log("AFTER DLL: BM_Load | ann="+IntegerToString(g_ann));
 
       if(g_ann>=0)
       {
-         BOS_Log("Existing model loaded successfully.");
+         BOS_Log("Existing model loaded.");
          return true;
       }
 
-      BOS_Log("Existing model load failed; initial training will begin.");
+      BOS_Log("Existing model load failed.");
    }
-   else
-      BOS_Log("Model file absent. BM_Load is SKIPPED; no model-load DLL call.");
 
    return BOS_TrainInitialModel();
 }
 
 //====================================================================
-// Replay buffer and online learning
+// Replay state
 //====================================================================
 bool BOS_ReadReplayState(int &count,int &next)
 {
    count=0;
    next=0;
-   int h=FileOpen(g_replayStateFile,FILE_BIN|FILE_READ);
-   if(h==INVALID_HANDLE) return true;
+
+   int h=FileOpen(g_replayStateFile,
+                  FILE_BIN|FILE_READ);
+
+   if(h==INVALID_HANDLE)
+      return true;
 
    count=FileReadInteger(h,INT_VALUE);
    next=FileReadInteger(h,INT_VALUE);
+
    FileClose(h);
 
-   if(count<0 || count>ReplayCapacity || next<0 || next>=ReplayCapacity)
+   if(count<0 || count>ReplayCapacity ||
+      next<0 || next>=ReplayCapacity)
    {
       count=0;
       next=0;
-      Print("Replay state invalid; resetting replay index.");
       return false;
    }
+
    return true;
 }
 
 bool BOS_WriteReplayState(int count,int next)
 {
-   int h=FileOpen(g_replayStateFile,FILE_BIN|FILE_WRITE);
-   if(h==INVALID_HANDLE) return false;
+   int h=FileOpen(g_replayStateFile,
+                  FILE_BIN|FILE_WRITE);
+
+   if(h==INVALID_HANDLE)
+      return false;
+
    FileWriteInteger(h,count,INT_VALUE);
    FileWriteInteger(h,next,INT_VALUE);
+
    FileClose(h);
+
    return true;
 }
 
-bool BOS_ReplayAppendAndTrain(int ann,double &features[],double &target[])
+//====================================================================
+// Append one completed sample to replay buffer.
+// IMPORTANT: This function does NOT train the network.
+//====================================================================
+bool BOS_ReplayAppend(double &features[],
+                      double &target[])
 {
-   int count,next;
-   BOS_ReadReplayState(count,next);
+   if(ArraySize(features)!=BOS_INPUTS ||
+      ArraySize(target)!=BOS_OUTPUTS)
+      return false;
 
-   int h=FileOpen(g_replayFile,FILE_BIN|FILE_READ|FILE_WRITE);
+   int count,next;
+
+   if(!BOS_ReadReplayState(count,next))
+   {
+      BOS_Log("Replay state invalid.");
+      return false;
+   }
+
+   int h=FileOpen(g_replayFile,
+                  FILE_BIN|FILE_READ|FILE_WRITE);
+
    if(h==INVALID_HANDLE)
-      h=FileOpen(g_replayFile,FILE_BIN|FILE_WRITE);
+      h=FileOpen(g_replayFile,
+                 FILE_BIN|FILE_WRITE);
 
    if(h==INVALID_HANDLE)
    {
-      Print("Cannot open replay buffer. Error=",GetLastError());
+      BOS_Log("Cannot open replay file.");
       return false;
    }
 
    long recordBytes=260*8;
+
    FileSeek(h,(long)next*recordBytes,SEEK_SET);
-   for(int i=0;i<BOS_INPUTS;i++) FileWriteDouble(h,features[i]);
-   for(int j=0;j<BOS_OUTPUTS;j++) FileWriteDouble(h,target[j]);
+
+   for(int i=0;i<BOS_INPUTS;i++)
+      FileWriteDouble(h,features[i]);
+
+   for(int j=0;j<BOS_OUTPUTS;j++)
+      FileWriteDouble(h,target[j]);
+
    FileFlush(h);
    FileClose(h);
 
    count=MathMin(ReplayCapacity,count+1);
    next=(next+1)%ReplayCapacity;
+
    if(!BOS_WriteReplayState(count,next))
-   {
-      Print("Could not save replay state.");
       return false;
-   }
 
-   h=FileOpen(g_replayFile,FILE_BIN|FILE_READ);
-   if(h==INVALID_HANDLE) return false;
+   return true;
+}
 
-   BOS_LogCall("f2M_reset_MSE before online replay training");
-   int replayReset=f2M_reset_MSE(ann);
-   BOS_LogReturn("f2M_reset_MSE before online replay training",replayReset);
+//====================================================================
+// One batch online training cycle.
+// Called once after all newly expired signals have been collected.
+//====================================================================
+bool BOS_TrainReplayBatch()
+{
+   if(g_ann<0)
+      return false;
+
+   int count,next;
+
+   if(!BOS_ReadReplayState(count,next))
+      return false;
+
+   if(count<=0)
+      return true;
+
+   int h=FileOpen(g_replayFile,
+                  FILE_BIN|FILE_READ);
+
+   if(h==INVALID_HANDLE)
+      return false;
+
+   g_trainingInProgress=true;
+   g_onlineTraining=true;
+   BOS_UpdateAutoButton();
+   BOS_UpdateManualButton();
+
+   BOS_Log("ONLINE BATCH TRAINING STARTED. Records="+
+           IntegerToString(count));
+
+   int resetResult=f2M_reset_MSE(g_ann);
+
+   BOS_LogReturn("Online batch reset MSE",resetResult);
+
+   long recordBytes=260*8;
+
    int oldest=(next-count+ReplayCapacity)%ReplayCapacity;
 
-   for(int epoch=0;epoch<OnlineReplayEpochs;epoch++)
+   bool success=true;
+
+   for(int epoch=0;epoch<OnlineReplayEpochs && success;epoch++)
    {
       for(int r=0;r<count;r++)
       {
          int slot=(oldest+r)%ReplayCapacity;
+
          FileSeek(h,(long)slot*recordBytes,SEEK_SET);
 
          double x[256];
          double y[4];
-         for(int a=0;a<BOS_INPUTS;a++) x[a]=FileReadDouble(h);
-         for(int b=0;b<BOS_OUTPUTS;b++) y[b]=FileReadDouble(h);
 
-         BOS_LogCall("f2M_train online replay epoch="+IntegerToString(epoch)+
-                     " record="+IntegerToString(r));
-         int onlineTrainResult=f2M_train(ann,x,y);
-         BOS_LogReturn("f2M_train online replay",onlineTrainResult);
-         if(onlineTrainResult!=0)
+         for(int a=0;a<BOS_INPUTS;a++)
+            x[a]=FileReadDouble(h);
+
+         for(int b=0;b<BOS_OUTPUTS;b++)
+            y[b]=FileReadDouble(h);
+
+         int result=f2M_train(g_ann,x,y);
+
+         if(result!=0)
          {
-            FileClose(h);
-            BOS_Log("Online replay training failed.");
-            return false;
+            BOS_Log("Online batch training failed. Epoch="+
+                    IntegerToString(epoch)+
+                    " record="+IntegerToString(r));
+
+            success=false;
+            break;
          }
       }
    }
+
    FileClose(h);
 
-   // Save to the same symbol-specific model path. This can recreate a
-   // model file deleted while the Expert was running; it does not retrain
-   // from scratch or trigger a new startup check.
-   BOS_LogCall("BM_Save after online replay");
-   bool onlineSave=BM_Save(ann,BOS_DataPath(g_modelFile));
-   BOS_Log("AFTER DLL: BM_Save online | result="+(onlineSave?"true":"false"));
-   return onlineSave;
+   if(success)
+   {
+      bool saved=BM_Save(g_ann,
+                         BOS_DataPath(g_modelFile));
+
+      if(!saved)
+      {
+         BOS_Log("Online batch model save failed.");
+         success=false;
+      }
+   }
+
+   g_onlineTraining=false;
+   g_trainingInProgress=false;
+   BOS_UpdateAutoButton();
+   BOS_UpdateManualButton();
+
+   BOS_Log(success ?
+           "ONLINE BATCH TRAINING COMPLETED." :
+           "ONLINE BATCH TRAINING FAILED.");
+
+   return success;
 }
 
 //====================================================================
-// Pending signal persistence and outcome processing
+// Signal chart objects
 //====================================================================
-bool BOS_SavePending(datetime signalTime,datetime expiryTime,
-                     double entryPrice,bool isCall,int expiryMinutes,
-                     double &outputs[],double &features[])
+string BOS_SignalObjectBase(datetime signalTime,bool isCall)
 {
-   string name=BOS_PendingFile(signalTime,isCall);
-   if(FileIsExist(name))
+   return "BOS_SIG_"+g_symbolKey+"_"+
+          IntegerToString((int)signalTime)+
+          (isCall?"_C":"_P");
+}
+
+void BOS_DrawSignal(datetime signalTime,
+                    datetime expiryTime,
+                    double entryPrice,
+                    bool isCall,
+                    int status,
+                    bool won,
+                    double exitPrice)
+{
+   datetime barTime=signalTime-60;
+   int shift=iBarShift(Symbol(),PERIOD_M1,barTime,false);
+
+   double point=MarketInfo(Symbol(),MODE_POINT);
+   if(point<=0.0) point=Point;
+
+   double markerPrice=entryPrice;
+   if(shift>=0)
    {
-      Print("Pending signal already exists; duplicate signal suppressed: ",name);
-      return false;
+      if(isCall)
+         markerPrice=iLow(Symbol(),PERIOD_M1,shift)-point*3.0;
+      else
+         markerPrice=iHigh(Symbol(),PERIOD_M1,shift)+point*3.0;
    }
-   int h=FileOpen(name,FILE_BIN|FILE_WRITE);
-   if(h==INVALID_HANDLE)
+
+   string base=BOS_SignalObjectBase(signalTime,isCall);
+   string arrowName=base+"_ARROW";
+   string textName=base+"_TEXT";
+
+   color signalColor=(isCall?clrDodgerBlue:clrOrangeRed);
+   string stateText="PENDING";
+
+   if(status==1)
    {
-      Print("Cannot create pending signal file ",name,
-            " error=",GetLastError());
+      stateText=(won?"WIN":"LOSS");
+      signalColor=(won?clrLimeGreen:clrTomato);
+   }
+
+   string side=(isCall?"CALL":"PUT");
+   string label=side+" | Exp "+
+                TimeToString(expiryTime,TIME_MINUTES)+
+                " | "+stateText;
+
+   if(ObjectFind(0,arrowName)<0)
+      ObjectCreate(0,arrowName,OBJ_ARROW,0,barTime,markerPrice);
+   else
+      ObjectMove(0,arrowName,0,barTime,markerPrice);
+
+   ObjectSetInteger(0,arrowName,OBJPROP_ARROWCODE,
+                    (isCall?233:234));
+   ObjectSetInteger(0,arrowName,OBJPROP_COLOR,signalColor);
+   ObjectSetInteger(0,arrowName,OBJPROP_WIDTH,2);
+   ObjectSetInteger(0,arrowName,OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,arrowName,OBJPROP_HIDDEN,true);
+
+   double textPrice=markerPrice+(isCall?-point*8.0:point*8.0);
+
+   if(ObjectFind(0,textName)<0)
+      ObjectCreate(0,textName,OBJ_TEXT,0,barTime,textPrice);
+   else
+      ObjectMove(0,textName,0,barTime,textPrice);
+
+   ObjectSetText(textName,label,8,"Arial",signalColor);
+   ObjectSetInteger(0,textName,OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,textName,OBJPROP_HIDDEN,true);
+
+   ChartRedraw(0);
+}
+
+// Read the persistent pending/completed record and reconstruct its chart mark.
+bool BOS_ReadPendingRecord(string fileName,
+                           int &status,
+                           datetime &signalTime,
+                           datetime &expiryTime,
+                           double &entryPrice,
+                           bool &isCall,
+                           int &expiryMinutes,
+                           double &exitPrice,
+                           bool &won,
+                           double &predicted[],
+                           double &features[])
+{
+   int h=FileOpen(fileName,FILE_BIN|FILE_READ);
+   if(h==INVALID_HANDLE)
+      return false;
+
+   int magic=FileReadInteger(h,INT_VALUE);
+   if(magic!=BOS_PENDING_MAGIC)
+   {
+      FileClose(h);
+      BOS_Log("Unsupported pending record format: "+fileName);
       return false;
    }
 
+   status=FileReadInteger(h,INT_VALUE);
+   signalTime=(datetime)FileReadDouble(h);
+   expiryTime=(datetime)FileReadDouble(h);
+   entryPrice=FileReadDouble(h);
+   double direction=FileReadDouble(h);
+   expiryMinutes=(int)FileReadInteger(h,INT_VALUE);
+   exitPrice=FileReadDouble(h);
+   int resultValue=FileReadInteger(h,INT_VALUE);
+
+   isCall=(direction>0.0);
+   won=(resultValue==1);
+
+   ArrayResize(predicted,BOS_OUTPUTS);
+   ArrayResize(features,BOS_INPUTS);
+
+   for(int i=0;i<BOS_OUTPUTS;i++)
+      predicted[i]=FileReadDouble(h);
+
+   for(int j=0;j<BOS_INPUTS;j++)
+      features[j]=FileReadDouble(h);
+
+   bool valid=(FileSize(h)==2136 &&
+               status>=0 && status<=1 &&
+               signalTime>0 && expiryTime>signalTime &&
+               entryPrice>0.0 && expiryMinutes>=3 &&
+               expiryMinutes<=30);
+
+   FileClose(h);
+   return valid;
+}
+
+bool BOS_WritePendingRecord(string fileName,
+                            int status,
+                            datetime signalTime,
+                            datetime expiryTime,
+                            double entryPrice,
+                            bool isCall,
+                            int expiryMinutes,
+                            double exitPrice,
+                            int resultValue,
+                            double &predicted[],
+                            double &features[])
+{
+   int h=FileOpen(fileName,FILE_BIN|FILE_WRITE);
+   if(h==INVALID_HANDLE)
+      return false;
+
+   ResetLastError();
+   FileWriteInteger(h,BOS_PENDING_MAGIC,INT_VALUE);
+   FileWriteInteger(h,status,INT_VALUE);
+   FileWriteDouble(h,(double)signalTime);
    FileWriteDouble(h,(double)expiryTime);
    FileWriteDouble(h,entryPrice);
    FileWriteDouble(h,isCall?1.0:-1.0);
-   FileWriteDouble(h,(double)expiryMinutes);
-   for(int i=0;i<BOS_OUTPUTS;i++) FileWriteDouble(h,outputs[i]);
-   for(int j=0;j<BOS_INPUTS;j++) FileWriteDouble(h,features[j]);
+   FileWriteInteger(h,expiryMinutes,INT_VALUE);
+   FileWriteDouble(h,exitPrice);
+   FileWriteInteger(h,resultValue,INT_VALUE);
+
+   for(int i=0;i<BOS_OUTPUTS;i++)
+      FileWriteDouble(h,predicted[i]);
+
+   for(int j=0;j<BOS_INPUTS;j++)
+      FileWriteDouble(h,features[j]);
+
+   FileFlush(h);
+   bool ok=(GetLastError()==0 && FileSize(h)==2136);
    FileClose(h);
+   return ok;
+}
+
+void BOS_RestoreChartSignals()
+{
+   string found;
+   long search=FileFindFirst(g_pendingPrefix+"*.bin",found);
+
+   if(search<0)
+      return;
+
+   do
+   {
+      int status,expiryMinutes;
+      datetime signalTime,expiryTime;
+      double entryPrice,exitPrice;
+      bool isCall,won;
+      double predicted[],features[];
+
+      if(BOS_ReadPendingRecord(found,status,signalTime,expiryTime,
+                               entryPrice,isCall,expiryMinutes,
+                               exitPrice,won,predicted,features))
+      {
+         BOS_DrawSignal(signalTime,expiryTime,entryPrice,
+                        isCall,status,won,exitPrice);
+
+         if(isCall)
+         {
+            if(signalTime>g_lastCallSignalTime)
+               g_lastCallSignalTime=signalTime;
+         }
+         else
+         {
+            if(signalTime>g_lastPutSignalTime)
+               g_lastPutSignalTime=signalTime;
+         }
+      }
+   }
+   while(FileFindNext(search,found));
+
+   FileFindClose(search);
+}
+
+//====================================================================
+// Pending signal persistence
+//====================================================================
+bool BOS_SavePending(datetime signalTime,
+                     datetime expiryTime,
+                     double entryPrice,
+                     bool isCall,
+                     int expiryMinutes,
+                     double &outputs[],
+                     double &features[])
+{
+   string name=BOS_PendingFile(signalTime,isCall);
+
+   if(FileIsExist(name))
+      return false;
+
+   bool saved=BOS_WritePendingRecord(name,0,signalTime,expiryTime,
+                                     entryPrice,isCall,expiryMinutes,
+                                     0.0,-1,outputs,features);
+   if(!saved)
+   {
+      BOS_Log("Cannot create pending file: "+name);
+      return false;
+   }
+
+   BOS_DrawSignal(signalTime,expiryTime,entryPrice,
+                  isCall,0,false,0.0);
    return true;
 }
 
-void BOS_ProcessOnePending(string fileName)
+//====================================================================
+// Process one pending signal.
+// Expired outcomes are appended to replay buffer only.
+// No training is performed here.
+//====================================================================
+bool BOS_ProcessOnePending(string fileName)
 {
-   double predicted[4] = {0.0, 0.0, 0.0, 0.0};
-   int h=FileOpen(fileName,FILE_BIN|FILE_READ);
-   if(h==INVALID_HANDLE) return;
+   int status,expiryMinutes;
+   datetime signalTime,expiryTime;
+   double entryPrice,exitPrice;
+   bool isCall,won;
+   double predicted[],features[];
 
-   datetime expiryTime=(datetime)FileReadDouble(h);
-   double entryPrice=FileReadDouble(h);
-   double direction=FileReadDouble(h);
-   int expiryMinutes=(int)FileReadDouble(h);
+   if(!BOS_ReadPendingRecord(fileName,status,signalTime,expiryTime,
+                             entryPrice,isCall,expiryMinutes,
+                             exitPrice,won,predicted,features))
+      return false;
 
-   for(int i=0;i<BOS_OUTPUTS;i++) predicted[i]=FileReadDouble(h);
+   // Completed records remain on disk and are never appended twice
+   // during normal subsequent processing.
+   if(status==1)
+   {
+      BOS_DrawSignal(signalTime,expiryTime,entryPrice,
+                     isCall,1,won,exitPrice);
+      return false;
+   }
 
-   double features[256];
-   for(int j=0;j<BOS_INPUTS;j++) features[j]=FileReadDouble(h);
-   FileClose(h);
+   // Never determine an outcome before expiry.
+   if(TimeCurrent()<expiryTime)
+      return false;
 
-   if(TimeCurrent()<expiryTime+1) return;
-
+   // expiryTime is aligned to an M1 boundary by signal generation.
+   // The candle immediately before that boundary supplies the exit close.
    int shift=iBarShift(Symbol(),PERIOD_M1,expiryTime-1,false);
-   if(shift<1) return;
+   if(shift<1)
+      return false;
 
    datetime barOpen=iTime(Symbol(),PERIOD_M1,shift);
-   if(barOpen<=0 || barOpen+60<expiryTime) return;
+   if(barOpen<=0 || barOpen+60<expiryTime)
+      return false;
 
-   double exitPrice=iClose(Symbol(),PERIOD_M1,shift);
-   if(exitPrice<=0.0) return;
+   double actualExit=iClose(Symbol(),PERIOD_M1,shift);
+   if(actualExit<=0.0 || !MathIsValidNumber(actualExit))
+      return false;
 
-   bool isCall=(direction>0.0);
-   bool won=(isCall ? exitPrice>entryPrice : exitPrice<entryPrice);
+   won=(isCall ? actualExit>entryPrice : actualExit<entryPrice);
 
-   // Keep the other direction's previous output as the source version did.
-   // Only the realized direction's expiry/confidence target is replaced.
-   double target[4];
-   for(int k=0;k<BOS_OUTPUTS;k++) target[k]=predicted[k];
+   double target[BOS_OUTPUTS];
+   for(int k=0;k<BOS_OUTPUTS;k++)
+      target[k]=predicted[k];
 
    if(isCall)
    {
@@ -669,30 +1073,61 @@ void BOS_ProcessOnePending(string fileName)
       target[3]=(won?1.0:0.0);
    }
 
-   BOS_Log("Processing expired pending signal: "+fileName+
-           " | direction="+(isCall?"CALL":"PUT")+
-           " | won="+(won?"true":"false"));
-   bool updated=BOS_ReplayAppendAndTrain(g_ann,features,target);
+   // Append the realized result first. Keep the pending record if append fails.
+   if(!BOS_ReplayAppend(features,target))
+   {
+      BOS_Log("Could not append expired outcome. Pending retained: "+
+              fileName);
+      return false;
+   }
+
+   // Persist completion and exit price; this same record drives the chart update.
+   if(!BOS_WritePendingRecord(fileName,1,signalTime,expiryTime,
+                             entryPrice,isCall,expiryMinutes,
+                             actualExit,(won?1:0),predicted,features))
+   {
+      BOS_Log("WARNING: replay append succeeded but completed state could not be saved: "+
+              fileName);
+      return false;
+   }
+
+   BOS_DrawSignal(signalTime,expiryTime,entryPrice,
+                  isCall,1,won,actualExit);
+
    string side=(isCall?"CALL":"PUT");
    string result=(won?"WIN":"LOSS");
-   string report=StringFormat(
-      "%s %s %s | expiry=%d min | entry=%s | exit=%s | online_update=%s",
-      Symbol(),side,result,expiryMinutes,
-      DoubleToString(entryPrice,Digits),
-      DoubleToString(exitPrice,Digits),(updated?"OK":"FAILED"));
 
-   if(LogSignalResults) Print(report);
-   FileDelete(fileName);
+   string report=StringFormat(
+      "%s %s %s | expiry=%d min | entry=%s | exit=%s | queued for batch",
+      Symbol(),
+      side,
+      result,
+      expiryMinutes,
+      DoubleToString(entryPrice,Digits),
+      DoubleToString(actualExit,Digits));
+
+   if(LogSignalResults)
+      Print(report);
+
+   return true;
 }
 
-void BOS_ProcessPendingSignals()
+//====================================================================
+// Collect all expired outcomes.
+// Returns number of newly appended samples.
+//====================================================================
+int BOS_ProcessPendingSignals()
 {
    string found;
    string files[];
+
    int total=0;
+   int appended=0;
 
    long search=FileFindFirst(g_pendingPrefix+"*.bin",found);
-   if(search<0) return;
+
+   if(search<0)
+      return 0;
 
    do
    {
@@ -701,90 +1136,299 @@ void BOS_ProcessPendingSignals()
       total++;
    }
    while(FileFindNext(search,found));
+
    FileFindClose(search);
 
-   // Process a snapshot of names so deleting a file cannot skip the next one.
    for(int i=0;i<total;i++)
-      BOS_ProcessOnePending(files[i]);
+   {
+      if(BOS_ProcessOnePending(files[i]))
+         appended++;
+   }
+
+   if(appended>0)
+   {
+      BOS_Log("Expired outcomes collected="+
+              IntegerToString(appended));
+   }
+
+   return appended;
 }
 
 //====================================================================
-// Model inference and signal generation
+// Inference and signal generation
 //====================================================================
-void BOS_RunInference()
+void BOS_RunInferenceCore()
 {
-   if(g_ann<0)
+   if(g_ann<0 || !g_initialTrainingComplete)
    {
-      Print("Model is not initialized in memory.");
+      BOS_Log("Inference rejected: model is not ready.");
+      return;
+   }
+
+   if(g_trainingInProgress || g_onlineTraining)
+   {
+      BOS_Log("Inference rejected: training is active.");
       return;
    }
 
    double features[];
+
    if(BF_GetFeatures(Symbol(),1,features)!=BOS_INPUTS)
    {
-      Print("Feature extraction failed. Check M1/M5/M15/M30 history.");
+      BOS_Log("Feature extraction failed.");
       return;
    }
 
-   double outputs[];
-   BOS_LogCall("BM_Predict inference");
+   double outputs[BOS_OUTPUTS];
+
+   ArrayInitialize(outputs,0.0);
+
    bool predictResult=BM_Predict(g_ann,features,outputs);
-   BOS_Log("AFTER DLL: BM_Predict | result="+(predictResult?"true":"false"));
-   if(!predictResult)
+
+   if(!predictResult || ArraySize(outputs)!=BOS_OUTPUTS)
    {
-      Print("FANN inference failed.");
+      BOS_Log("FANN inference failed or invalid output size.");
       return;
    }
+
+for(int i=0;i<BOS_OUTPUTS;i++)
+{
+   if(!MathIsValidNumber(outputs[i]))
+   {
+      BOS_Log("FANN returned invalid output at index "+
+              IntegerToString(i));
+      return;
+   }
+}
 
    int callExpiry=BM_ExpiryFromOutput(outputs[0]);
    int putExpiry=BM_ExpiryFromOutput(outputs[2]);
+
    double callConfidence=outputs[1]*100.0;
    double putConfidence=outputs[3]*100.0;
 
    double entry=iClose(Symbol(),PERIOD_M1,1);
+
    datetime signalTime=iTime(Symbol(),PERIOD_M1,1)+60;
-   if(entry<=0.0 || signalTime<=0) return;
+
+   if(entry<=0.0 || signalTime<=0)
+      return;
 
    if(callConfidence>=MinCallConfidence &&
       signalTime!=g_lastCallSignalTime)
    {
-      datetime callExpiryTime=signalTime+callExpiry*60;
-      if(BOS_SavePending(signalTime,callExpiryTime,entry,true,
-                         callExpiry,outputs,features))
+      datetime expiryTime=signalTime+callExpiry*60;
+
+      if(BOS_SavePending(signalTime,
+                         expiryTime,
+                         entry,
+                         true,
+                         callExpiry,
+                         outputs,
+                         features))
       {
          g_lastCallSignalTime=signalTime;
+
          BOS_Notify(StringFormat(
             "%s | CALL | expiry %d min | confidence %.1f%% | reference %s",
-            Symbol(),callExpiry,callConfidence,DoubleToString(entry,Digits)));
+            Symbol(),
+            callExpiry,
+            callConfidence,
+            DoubleToString(entry,Digits)));
       }
    }
 
    if(putConfidence>=MinPutConfidence &&
       signalTime!=g_lastPutSignalTime)
    {
-      datetime putExpiryTime=signalTime+putExpiry*60;
-      if(BOS_SavePending(signalTime,putExpiryTime,entry,false,
-                         putExpiry,outputs,features))
+      datetime expiryTime=signalTime+putExpiry*60;
+
+      if(BOS_SavePending(signalTime,
+                         expiryTime,
+                         entry,
+                         false,
+                         putExpiry,
+                         outputs,
+                         features))
       {
          g_lastPutSignalTime=signalTime;
+
          BOS_Notify(StringFormat(
             "%s | PUT | expiry %d min | confidence %.1f%% | reference %s",
-            Symbol(),putExpiry,putConfidence,DoubleToString(entry,Digits)));
+            Symbol(),
+            putExpiry,
+            putConfidence,
+            DoubleToString(entry,Digits)));
       }
    }
 }
 
+// Public inference entry point. The manual trigger is locked for the full
+// analysis interval; automatic deadlines remain pending in the scheduler.
+void BOS_RunInference()
+{
+   if(g_ann<0 || !g_initialTrainingComplete ||
+      g_trainingInProgress || g_onlineTraining || g_inferenceRunning)
+   {
+      BOS_Log("Inference request rejected: model busy or unavailable.");
+      return;
+   }
+
+   g_inferenceRunning=true;
+   BOS_UpdateManualButton();
+
+   BOS_RunInferenceCore();
+
+   g_inferenceRunning=false;
+   BOS_UpdateManualButton();
+}
+
 //====================================================================
-// MT4 event handlers
+// M1 scheduler
+//====================================================================
+int BOS_AutoIntervalSeconds()
+{
+   if(AutoRunEveryNBars<=0)
+      return 0;
+
+   return AutoRunEveryNBars*60;
+}
+
+void BOS_InitializeAutoSchedule()
+{
+   datetime currentM1Open=iTime(Symbol(),PERIOD_M1,0);
+
+   if(currentM1Open<=0)
+      currentM1Open=TimeCurrent()-(TimeCurrent()%60);
+
+   g_lastM1BarOpen=currentM1Open;
+
+   // First automatic execution occurs after N newly closed M1 bars.
+   g_nextAutoDue=currentM1Open+
+                  BOS_AutoIntervalSeconds();
+}
+
+void BOS_AdvanceAutoSchedule(datetime now)
+{
+   int interval=BOS_AutoIntervalSeconds();
+
+   if(interval<=0)
+   {
+      g_nextAutoDue=0;
+      return;
+   }
+
+   if(g_nextAutoDue<=0)
+   {
+      g_nextAutoDue=now+interval;
+      return;
+   }
+
+   // Move to the next future deadline.
+   // Missed deadlines are discarded, never queued.
+   while(g_nextAutoDue<=now)
+      g_nextAutoDue+=interval;
+}
+
+bool BOS_AutoDeadlineExpired(datetime now)
+{
+   if(!g_autoEnabled || AutoRunEveryNBars<=0 ||
+      g_nextAutoDue<=0)
+      return false;
+
+   return (now>=g_nextAutoDue);
+}
+
+bool BOS_AutoDeadlineStillValid(datetime now)
+{
+   if(g_nextAutoDue<=0)
+      return false;
+
+   int grace=BOS_AutoIntervalSeconds()/2;
+
+   return (now<=g_nextAutoDue+grace);
+}
+
+//====================================================================
+// Main M1 event processing
+//====================================================================
+void BOS_OnNewM1Bar()
+{
+   datetime currentOpen=iTime(Symbol(),PERIOD_M1,0);
+   if(currentOpen<=0)
+      return;
+
+   // Outcome collection and replay training are performed once per new M1 bar.
+   if(currentOpen!=g_lastM1BarOpen)
+   {
+      g_lastM1BarOpen=currentOpen;
+
+      int collected=BOS_ProcessPendingSignals();
+
+      if(collected>0)
+      {
+         bool trained=BOS_TrainReplayBatch();
+
+         if(!trained)
+            BOS_Log("Online batch training did not complete successfully.");
+      }
+   }
+
+   // IMPORTANT: inspect the Auto deadline on EVERY tick, not only on a new
+   // M1 bar. This allows a deferred trigger to fire as soon as a blocking
+   // analysis/training operation finishes, provided its grace window remains.
+   if(!g_autoEnabled || AutoRunEveryNBars<=0)
+      return;
+
+   datetime now=TimeCurrent();
+   if(!BOS_AutoDeadlineExpired(now))
+      return;
+
+   datetime due=g_nextAutoDue;
+   int grace=BOS_AutoIntervalSeconds()/2;
+   bool deadlineValid=(now<=due+grace);
+
+   if(g_trainingInProgress || g_onlineTraining || g_inferenceRunning)
+   {
+      if(deadlineValid)
+      {
+         // Keep the same due time; the next tick checks again.
+         return;
+      }
+
+      BOS_AdvanceAutoSchedule(now);
+      BOS_Log("Auto trigger cancelled: model remained busy beyond grace window.");
+      return;
+   }
+
+   // Consume this deadline exactly once.
+   BOS_AdvanceAutoSchedule(now);
+
+   if(deadlineValid)
+   {
+      BOS_Log("Automatic M1 trigger fired.");
+      BOS_RunInference();
+   }
+   else
+   {
+      BOS_Log("Automatic trigger cancelled: grace deadline expired.");
+   }
+}
+
+//====================================================================
+// Initialization
 //====================================================================
 int OnInit()
 {
    if(AutoRunEveryNBars<0 ||
       MinCallConfidence<0.0 || MinCallConfidence>100.0 ||
       MinPutConfidence<0.0 || MinPutConfidence>100.0 ||
-      MaxInitialSamples<500 || InitialEpochs<1 ||
-      DesiredTrainingMSE<=0.0 || MinFavorablePoints<0.0 ||
-      ReplayCapacity<10 || ReplayCapacity>5000 ||
+      MaxInitialSamples<500 ||
+      InitialEpochs<1 ||
+      DesiredTrainingMSE<=0.0 ||
+      MinFavorablePoints<0.0 ||
+      ReplayCapacity<10 ||
+      ReplayCapacity>5000 ||
       OnlineReplayEpochs<1)
    {
       Print("Invalid input parameters.");
@@ -792,102 +1436,158 @@ int OnInit()
    }
 
    BOS_InitFileNames();
-   BOS_Log("==================================================");
-   BOS_Log("Diagnostic Expert starting. Version 2.10-DIAG");
-   BOS_Log("Terminal data path="+TerminalInfoString(TERMINAL_DATA_PATH));
-   BOS_Log("Symbol="+Symbol()+" timeframe="+IntegerToString(Period()));
-   BOS_Log("==================================================");
-   g_autoEnabled=(AutoTriggerInitiallyOn && AutoRunEveryNBars>0);
 
-   BOS_Log("Creating chart controls.");
+   BOS_Log("==================================================");
+   BOS_Log("Binary Opportunity Expert 2.22 starting.");
+   BOS_Log("Symbol="+Symbol());
+   BOS_Log("Chart timeframe="+IntegerToString(Period()));
+   BOS_Log("Trigger timeframe=M1");
+   BOS_Log("==================================================");
+
+   // Both triggers are disabled until model initialization succeeds.
+   g_autoEnabled=false;
+   g_initialTrainingComplete=false;
+
    BOS_CreateButtons();
-   BOS_Log("Chart controls created.");
 
-   // The model is checked/loaded/trained only once, at startup.
-   BOS_Log("Entering BOS_EnsureModel.");
-   if(!BOS_EnsureModel())
+   // Lock both triggers throughout initial model loading/training.
+   g_trainingInProgress=true;
+   BOS_UpdateAutoButton();
+   BOS_UpdateManualButton();
+
+   // Model file is checked only here.
+   bool modelReady=BOS_EnsureModel();
+
+   g_trainingInProgress=false;
+
+   if(!modelReady)
    {
-      BOS_Log("BOS_EnsureModel FAILED; Expert initialization will fail.");
-      Print("BinaryOpportunitySystem initialization failed.");
+      BOS_UpdateAutoButton();
+      BOS_UpdateManualButton();
+      BOS_Log("Model initialization failed.");
       return INIT_FAILED;
    }
 
-   g_lastChartBar=iTime(Symbol(),Period(),0);
-   g_barsSinceAutoRun=0;
+   g_initialTrainingComplete=true;
 
-   BOS_Log("BinaryOpportunitySystem initialized successfully.");
-   Print("BinaryOpportunitySystem initialized.");
-   Print("Symbol=",Symbol()," Model=",g_modelFile,
+   // Rebuild all pending and completed signal marks from local MT4 files.
+   BOS_RestoreChartSignals();
+
+   g_autoEnabled=(AutoTriggerInitiallyOn &&
+                  AutoRunEveryNBars>0);
+
+   BOS_InitializeAutoSchedule();
+
+   BOS_UpdateAutoButton();
+   BOS_UpdateManualButton();
+
+   Print("Binary Opportunity initialized.");
+   Print("Symbol=",Symbol(),
+         " Model=",g_modelFile,
          " Architecture=256-128-64-32-16-8-4",
-         " AutoEveryNBars=",AutoRunEveryNBars,
+         " AutoEveryM1Bars=",AutoRunEveryNBars,
          " AutoEnabled=",g_autoEnabled);
 
    return INIT_SUCCEEDED;
 }
 
+//====================================================================
+// Deinitialization
+//====================================================================
 void OnDeinit(const int reason)
 {
-   BOS_Log("OnDeinit called. reason="+IntegerToString(reason));
+   BOS_Log("OnDeinit. reason="+IntegerToString(reason));
+
    ObjectDelete(0,BOS_AUTO_BUTTON);
    ObjectDelete(0,BOS_RUN_BUTTON);
 
    if(g_ann>=0)
    {
-      BOS_LogCall("f2M_destroy during OnDeinit");
-      int destroyResult=f2M_destroy(g_ann);
-      BOS_LogReturn("f2M_destroy during OnDeinit",destroyResult);
+      int result=f2M_destroy(g_ann);
+
+      BOS_LogReturn("f2M_destroy",result);
+
       g_ann=-1;
    }
 }
 
-void OnChartEvent(const int id,const long &lparam,
-                  const double &dparam,const string &sparam)
+void OnChartEvent(const int id,
+                  const long &lparam,
+                  const double &dparam,
+                  const string &sparam)
 {
-   if(id!=CHARTEVENT_OBJECT_CLICK) return;
+   if(id != CHARTEVENT_OBJECT_CLICK)
+      return;
 
-   if(sparam==BOS_AUTO_BUTTON)
+   //==================================================
+   // AUTO TRIGGER BUTTON
+   //==================================================
+   if(sparam == BOS_AUTO_BUTTON)
    {
-      if(AutoRunEveryNBars<=0)
+      // Auto is unavailable during initial training.
+      // It remains available during inference
+      // and online/replay training.
+      if(!g_initialTrainingComplete ||
+         (g_trainingInProgress && !g_onlineTraining))
       {
-         g_autoEnabled=false;
-         Print("Automatic trigger is disabled because AutoRunEveryNBars=0.");
+         Print("Auto trigger unavailable during initial model initialization/training.");
+
+         BOS_UpdateAutoButton();
+         return;
+      }
+
+      // Toggle automatic trigger process only.
+      // No direct inference execution here.
+      g_autoEnabled = !g_autoEnabled;
+
+      if(g_autoEnabled)
+      {
+         BOS_InitializeAutoSchedule();
+         Print("Automatic trigger ENABLED.");
       }
       else
-         g_autoEnabled=!g_autoEnabled;
+      {
+         Print("Automatic trigger DISABLED.");
+      }
 
       BOS_UpdateAutoButton();
       return;
    }
 
-   if(sparam==BOS_RUN_BUTTON)
+   //==================================================
+   // MANUAL TRIGGER BUTTON
+   //==================================================
+   if(sparam == BOS_RUN_BUTTON)
    {
-      // Manual inference is independent of the automatic trigger state.
-      BOS_Log("Manual trigger pressed.");
+      // Manual trigger is unavailable during:
+      // Initial training, online training and inference.
+      if(!g_initialTrainingComplete ||
+         g_trainingInProgress ||
+         g_inferenceRunning)
+      {
+         Print("Manual trigger unavailable: model is busy.");
+
+         BOS_UpdateManualButton();
+         return;
+      }
+
+      // Execute manual inference.
       BOS_RunInference();
-      ObjectSetInteger(0,BOS_RUN_BUTTON,OBJPROP_STATE,false);
+
+      BOS_UpdateManualButton();
       return;
    }
 }
 
+//====================================================================
+// Tick handler
+//====================================================================
 void OnTick()
 {
-   if(g_ann<0) return;
+   if(g_ann<0 || !g_initialTrainingComplete)
+      return;
 
-   // Pending outcomes are processed regardless of automatic inference state.
-   BOS_ProcessPendingSignals();
-
-   datetime currentChartBar=iTime(Symbol(),Period(),0);
-   if(currentChartBar<=0 || currentChartBar==g_lastChartBar) return;
-
-   g_lastChartBar=currentChartBar;
-
-   if(!g_autoEnabled || AutoRunEveryNBars<=0) return;
-
-   g_barsSinceAutoRun++;
-   if(g_barsSinceAutoRun>=AutoRunEveryNBars)
-   {
-      g_barsSinceAutoRun=0;
-      BOS_Log("Automatic trigger fired after configured closed bars.");
-      BOS_RunInference();
-   }
+   // Outcome evaluation and trigger scheduling are based on M1,
+   // regardless of the chart timeframe.
+   BOS_OnNewM1Bar();
 }
