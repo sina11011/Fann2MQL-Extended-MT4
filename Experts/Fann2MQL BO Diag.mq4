@@ -1195,11 +1195,20 @@ void BOS_RunInferenceCore()
       return;
    }
 
-   double features[];
 
-   if(BF_GetFeatures(Symbol(),1,features)!=BOS_INPUTS)
+   double features[];
+   string featureError="";
+
+   int featureCount=BF_GetFeaturesDetailed(
+      Symbol(),
+      1,
+      features,
+      featureError
+   );
+
+   if(featureCount!=BOS_INPUTS)
    {
-      BOS_Log("Feature extraction failed.");
+      BOS_Log("Feature extraction failed: "+featureError);
       return;
    }
 
