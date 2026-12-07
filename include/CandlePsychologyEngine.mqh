@@ -15,7 +15,7 @@
 //| shift=1 means the most recently closed candle.                   |
 //+------------------------------------------------------------------+
 
-#define CPY_VERSION             "1.0"
+#define CPY_VERSION             "1.1"
 #define CPY_HISTORY              20
 #define CPY_ATR_PERIOD           14
 #define CPY_EPSILON              0.0000000001
@@ -1062,6 +1062,86 @@ int CPY_GetFeatures(
    CPY_Add(features,count,currentShootingContext);
    CPY_Add(features,count,bullishEngulfContext);
    CPY_Add(features,count,bearishEngulfContext);
+
+   // ---------------------------------------------------------------
+   // Group 9: Additional M1 multi-candle patterns (8 features)
+   // ---------------------------------------------------------------
+
+   double o3=iOpen(symbol,timeframe,shift+3);
+   double h3=iHigh(symbol,timeframe,shift+3);
+   double l3=iLow(symbol,timeframe,shift+3);
+   double c3=iClose(symbol,timeframe,shift+3);
+
+   double o4=iOpen(symbol,timeframe,shift+4);
+   double h4=iHigh(symbol,timeframe,shift+4);
+   double l4=iLow(symbol,timeframe,shift+4);
+   double c4=iClose(symbol,timeframe,shift+4);
+
+   // 96: Inverted hammer geometry
+   double invertedHammer=
+      CPY_N(CPY_Ratio(upper,2.0*(body+CPY_EPSILON)))*
+      CPY_N((0.20-lowerRatio)/0.20)*
+      CPY_N((0.45-bodyRatio)/0.45);
+   CPY_Add(features,count,invertedHammer);
+
+   // 97: Hanging-man context: hammer geometry after an upswing
+   CPY_Add(features,count,hammer*upTrendStrength);
+
+   // 98: Three-inside-up: bearish candle, bullish harami, confirmation
+   double middleBullHarami=0.0;
+   if(c2<o2 && c1>o1 &&
+      MathMax(o1,c1)<MathMax(o2,c2) &&
+      MathMin(o1,c1)>MathMin(o2,c2))
+      middleBullHarami=CPY_N(CPY_Ratio(body1,body2+CPY_EPSILON));
+   double threeInsideUp=0.0;
+   if(middleBullHarami>0.0 && c>o && c>=(o2+c2)/2.0)
+      threeInsideUp=CPY_N(middleBullHarami*CPY_Ratio(body,atr+CPY_EPSILON));
+   CPY_Add(features,count,threeInsideUp);
+
+   // 99: Three-inside-down
+   double middleBearHarami=0.0;
+   if(c2>o2 && c1<o1 &&
+      MathMax(o1,c1)<MathMax(o2,c2) &&
+      MathMin(o1,c1)>MathMin(o2,c2))
+      middleBearHarami=CPY_N(CPY_Ratio(body1,body2+CPY_EPSILON));
+   double threeInsideDown=0.0;
+   if(middleBearHarami>0.0 && c<o && c<=(o2+c2)/2.0)
+      threeInsideDown=CPY_N(middleBearHarami*CPY_Ratio(body,atr+CPY_EPSILON));
+   CPY_Add(features,count,threeInsideDown);
+
+   // 100: Three-outside-up: engulfing reversal plus follow-through
+   double threeOutsideUp=0.0;
+   if(c1>o1 && c2<o2 &&
+      o1<=c2 && c1>=o2 && c>o && c>h1)
+      threeOutsideUp=CPY_N(CPY_Ratio(body,atr+CPY_EPSILON));
+   CPY_Add(features,count,threeOutsideUp);
+
+   // 101: Three-outside-down
+   double threeOutsideDown=0.0;
+   if(c1<o1 && c2>o2 &&
+      o1>=c2 && c1<=o2 && c<o && c<l1)
+      threeOutsideDown=CPY_N(CPY_Ratio(body,atr+CPY_EPSILON));
+   CPY_Add(features,count,threeOutsideDown);
+
+   // 102: Rising three methods (five-candle continuation pattern)
+   double risingThree=0.0;
+   bool risingPullback=(c3<o3 && c2<o2 && c1<o1 &&
+      h3<=h4 && l3>=l4 && h2<=h4 && l2>=l4 &&
+      h1<=h4 && l1>=l4);
+   if(c4>o4 && (c4-o4)>atr*0.50 &&
+      risingPullback && c>o && c>c4)
+      risingThree=CPY_N(CPY_Ratio(c-c4,atr+CPY_EPSILON));
+   CPY_Add(features,count,risingThree);
+
+   // 103: Falling three methods
+   double fallingThree=0.0;
+   bool fallingPullback=(c3>o3 && c2>o2 && c1>o1 &&
+      h3<=h4 && l3>=l4 && h2<=h4 && l2>=l4 &&
+      h1<=h4 && l1>=l4);
+   if(c4<o4 && (o4-c4)>atr*0.50 &&
+      fallingPullback && c<o && c<c4)
+      fallingThree=CPY_N(CPY_Ratio(c4-c,atr+CPY_EPSILON));
+   CPY_Add(features,count,fallingThree);
 
    // ---------------------------------------------------------------
    // Final validation
