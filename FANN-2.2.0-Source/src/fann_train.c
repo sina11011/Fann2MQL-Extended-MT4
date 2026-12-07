@@ -94,11 +94,33 @@ FANN_EXTERNAL void FANN_API fann_train(struct fann *ann, fann_type * input,
 									   fann_type * desired_output)
 {
 	fann_run(ann, input);
-
 	fann_compute_MSE(ann, desired_output);
-
 	fann_backpropagate_MSE(ann);
+	fann_update_weights(ann);
+}
 
+/* Weighted incremental backpropagation: scales output error before
+ * backpropagation so every layer's gradient is multiplied by sample_weight.
+ * This path deliberately uses incremental gradient descent, not RPROP.
+ */
+FANN_EXTERNAL void FANN_API fann_train_weighted(struct fann *ann,
+                                                fann_type * input,
+                                                fann_type * desired_output,
+                                                fann_type sample_weight)
+{
+	unsigned int i;
+	if(ann == NULL || input == NULL || desired_output == NULL) return;
+	if(sample_weight != sample_weight || sample_weight < 0.0 || sample_weight > 1.0) return;
+	if(sample_weight == 0.0) return;
+	/* Disable momentum so the previous sample's update cannot leak into
+	 * the current sample's weighted gradient contribution. */
+	ann->learning_momentum = 0.0f;
+	fann_run(ann, input);
+	fann_compute_MSE(ann, desired_output);
+	if(ann->train_errors == NULL) return;
+	for(i = 0; i < ann->total_neurons; i++)
+		ann->train_errors[i] *= sample_weight;
+	fann_backpropagate_MSE(ann);
 	fann_update_weights(ann);
 }
 #endif

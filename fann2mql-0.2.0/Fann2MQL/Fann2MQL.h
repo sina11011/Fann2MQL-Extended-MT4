@@ -39,6 +39,7 @@ FANN2MQL_API int __stdcall f2M_get_num_input(int ann);
 FANN2MQL_API int __stdcall f2M_get_num_output(int ann);
 
 FANN2MQL_API int __stdcall f2M_train(int ann, double *input_vector, double *output_vector);
+FANN2MQL_API int __stdcall f2M_train_weighted(int ann, double *input_vector, double *output_vector, double sample_weight);
 FANN2MQL_API int __stdcall f2M_train_fast(int ann, double *input_vector, double *output_vector);
 FANN2MQL_API int __stdcall f2M_test(int ann, double *input_vector, double *output_vector);
 FANN2MQL_API double __stdcall f2M_get_MSE(int ann);

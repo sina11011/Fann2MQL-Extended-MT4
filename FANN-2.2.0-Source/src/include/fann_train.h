@@ -86,6 +86,9 @@ struct fann_train_data
  */ 
 FANN_EXTERNAL void FANN_API fann_train(struct fann *ann, fann_type * input,
 									   fann_type * desired_output);
+FANN_EXTERNAL void FANN_API fann_train_weighted(struct fann *ann, fann_type * input,
+                                                fann_type * desired_output,
+                                                fann_type sample_weight);
 
 #endif	/* NOT FIXEDFANN */
 	

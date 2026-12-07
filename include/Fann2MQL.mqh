@@ -11,6 +11,7 @@ int    f2M_randomize_weights(int ann,double min_weight,double max_weight);
 int    f2M_get_num_input(int ann);
 int    f2M_get_num_output(int ann);
 int    f2M_train(int ann,double &input_vector[],double &output_vector[]);
+int    f2M_train_weighted(int ann,double &input_vector[],double &output_vector[],double sample_weight);
 int    f2M_train_on_file(int ann,uchar &filename[],int max_epoch,float desired_error);
 int    f2M_test(int ann,double &input_vector[],double &output_vector[]);
 double f2M_get_MSE(int ann);
@@ -80,7 +81,8 @@ bool F2M_ValidateNetwork(int ann)
 bool F2M_ConfigureNetwork(int ann)
 {
    if(ann<0) return false;
-   if(f2M_set_training_algorithm(ann,FANN_TRAIN_RPROP)!=0) return false;
+   // Weighted training requires proportional gradient updates.
+   if(f2M_set_training_algorithm(ann,FANN_TRAIN_INCREMENTAL)!=0) return false;
    if(f2M_set_act_function_hidden(ann,FANN_SIGMOID_SYMMETRIC)!=0) return false;
    if(f2M_set_act_function_output(ann,FANN_SIGMOID)!=0) return false;
    return true;
