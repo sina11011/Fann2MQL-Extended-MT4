@@ -271,18 +271,25 @@ void BOS_WriteVectorLine(int handle,double &values[])
 void BOS_BuildTargets(string symbol,int shift,double &target[])
 {
    ArrayResize(target,BOS_OUTPUTS);
+   ArrayInitialize(target,0.0);
 
    double entry=iClose(symbol,PERIOD_M1,shift);
+
+   if(entry<=0.0)
+      return;
 
    double bestCall=-1.0e100;
    double bestPut=-1.0e100;
 
-   int callExpiry=3;
-   int putExpiry=3;
+   int callExpiry=0;
+   int putExpiry=0;
 
    for(int minutes=3;minutes<=30;minutes++)
    {
       int futureShift=shift-minutes;
+
+      if(futureShift<0)
+         continue;
 
       double future=iClose(symbol,PERIOD_M1,futureShift);
 
@@ -308,10 +315,19 @@ void BOS_BuildTargets(string symbol,int shift,double &target[])
    double minMove=MinFavorablePoints*
                   MarketInfo(symbol,MODE_POINT);
 
-   target[0]=BM_ExpiryTarget(callExpiry);
-   target[1]=(bestCall>=minMove ? 1.0 : 0.0);
-   target[2]=BM_ExpiryTarget(putExpiry);
-   target[3]=(bestPut>=minMove ? 1.0 : 0.0);
+   // CALL opportunity
+   if(callExpiry>0 && bestCall>=minMove)
+   {
+      target[0]=BM_ExpiryTarget(callExpiry);
+      target[1]=1.0;
+   }
+
+   // PUT opportunity
+   if(putExpiry>0 && bestPut>=minMove)
+   {
+      target[2]=BM_ExpiryTarget(putExpiry);
+      target[3]=1.0;
+   }
 }
 
 int BOS_CountValidSamples(string symbol,
