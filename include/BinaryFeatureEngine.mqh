@@ -7,11 +7,11 @@
 #include <TechnicalAnalysisEngine.mqh>
 #include <CandlePsychologyEngine.mqh>
 
-#define BF_VERSION       "1.1"
+#define BF_VERSION       "1.2"
 #define BF_FEATURES      256
 #define BF_BASE_TF       PERIOD_M1
-#define BF_TA_FEATURES   64
-#define BF_CPY_FEATURES  96
+#define BF_TA_FEATURES   72
+#define BF_CPY_FEATURES  104
 
 //==============================================================
 // ERROR HANDLING
@@ -20,103 +20,6 @@
 void BF_SetError(string &error,string stage,string message)
 {
    error=StringFormat("[BF:%s] %s",stage,message);
-}
-
-//==============================================================
-// TIMEFRAME UTILITIES
-//==============================================================
-
-// Returns the latest fully completed higher-timeframe candle
-// that was already closed at the M1 sample close time.
-
-int BF_CompletedShiftDetailed(
-   string symbol,
-   int higherTF,
-   datetime baseCloseTime,
-   string &error
-)
-{
-   error="";
-
-   int seconds=PeriodSeconds((ENUM_TIMEFRAMES)higherTF);
-   if(seconds<=0)
-   {
-      BF_SetError(error,"TIMEFRAME",
-         StringFormat("Invalid timeframe=%d",higherTF));
-      return(-1);
-   }
-
-   int bars=iBars(symbol,higherTF);
-   if(bars<=1)
-   {
-      BF_SetError(error,"HISTORY",
-         StringFormat("Insufficient bars. TF=%d bars=%d",higherTF,bars));
-      return(-1);
-   }
-
-   // Locate the HTF candle containing the final second of the M1 sample.
-   // The -1 is intentional: a candle closing exactly at baseCloseTime
-   // must be eligible, while a candle opening at that instant is not.
-   int s=iBarShift(symbol,higherTF,baseCloseTime-1,false);
-
-   if(s<0)
-   {
-      BF_SetError(error,"BAR_SHIFT",
-         StringFormat("iBarShift failed. TF=%d sampleClose=%s bars=%d",
-            higherTF,
-            TimeToString(baseCloseTime,TIME_DATE|TIME_SECONDS),
-            bars));
-      return(-1);
-   }
-
-   datetime barOpen=iTime(symbol,higherTF,s);
-   if(barOpen<=0)
-   {
-      BF_SetError(error,"BAR_TIME",
-         StringFormat("Invalid iTime. TF=%d shift=%d",higherTF,s));
-      return(-1);
-   }
-
-   datetime barClose=barOpen+seconds;
-
-   // If the located bar is still forming at the sample close,
-   // use the immediately preceding completed HTF bar.
-   if(barClose>baseCloseTime)
-      s++;
-
-   if(s<1 || s>=bars)
-   {
-      BF_SetError(error,"CLOSED_BAR",
-         StringFormat("No completed candle available. TF=%d shift=%d bars=%d",
-            higherTF,s,bars));
-      return(-1);
-   }
-
-   datetime selectedOpen=iTime(symbol,higherTF,s);
-   if(selectedOpen<=0 || selectedOpen+seconds>baseCloseTime)
-   {
-      BF_SetError(error,"CANDLE_ALIGNMENT",
-         StringFormat("Selected HTF candle is not closed at sample time. TF=%d shift=%d sampleClose=%s",
-            higherTF,s,
-            TimeToString(baseCloseTime,TIME_DATE|TIME_SECONDS)));
-      return(-1);
-   }
-
-   return(s);
-}
-
-// Backward-compatible version.
-
-int BF_CompletedShift(
-   string symbol,
-   int higherTF,
-   datetime baseCloseTime
-)
-{
-   string error="";
-   return BF_CompletedShiftDetailed(
-      symbol,higherTF,baseCloseTime,error
-   );
 }
 
 //==============================================================
@@ -279,15 +182,12 @@ bool BF_CheckCPYHistory(
 //==============================================================
 // DETAILED FEATURE EXTRACTION
 //
-// Feature layout:
+// M1-only feature layout:
+// 0..71    : Technical Analysis M1
+// 72..175  : Candle Psychology M1
+// 176..255 : Reserved neutral inputs (zero)
 //
-// 0..63     : Technical Analysis M1
-// 64..159   : Candle Psychology M1
-// 160..191  : Technical Analysis M5  (features 0..31)
-// 192..223  : Technical Analysis M15 (features 0..31)
-// 224..255  : Technical Analysis M30 (features 0..31)
-//
-// Total = 256
+// No higher-timeframe data is read by this engine.
 //==============================================================
 
 int BF_GetFeaturesDetailed(
@@ -312,33 +212,6 @@ int BF_GetFeaturesDetailed(
          StringFormat("Invalid M1 shift=%d",baseShift));
       return(-1);
    }
-
-   //===========================================================
-   // M1 SAMPLE TIME
-   //===========================================================
-
-   int m1Bars=iBars(symbol,BF_BASE_TF);
-
-   if(m1Bars<baseShift+100)
-   {
-      BF_SetError(error,"M1_HISTORY",
-         StringFormat(
-            "Insufficient M1 history. shift=%d bars=%d required=%d",
-            baseShift,m1Bars,baseShift+100
-         ));
-      return(-1);
-   }
-
-   datetime baseOpen=iTime(symbol,BF_BASE_TF,baseShift);
-
-   if(baseOpen<=0)
-   {
-      BF_SetError(error,"M1_TIME",
-         StringFormat("Invalid M1 candle time. shift=%d",baseShift));
-      return(-1);
-   }
-
-   datetime baseClose=baseOpen+60;
 
    //===========================================================
    // M1 TECHNICAL ANALYSIS
@@ -397,7 +270,7 @@ int BF_GetFeaturesDetailed(
    if(ArrayResize(out,BF_FEATURES)!=BF_FEATURES)
    {
       BF_SetError(error,"ALLOCATE",
-         "Could not allocate 256 feature values.");
+         "Could not allocate feature vector.");
       return(-1);
    }
 
@@ -410,66 +283,13 @@ int BF_GetFeaturesDetailed(
       out[k++]=cp[j];
 
    //===========================================================
-   // HIGHER TIMEFRAMES
+   // RESERVED INPUTS
+   // Keep the fixed 256-input network interface. Unused inputs
+   // remain neutral (zero); no other timeframe is queried.
    //===========================================================
 
-   int tfs[3];
-
-   tfs[0]=PERIOD_M5;
-   tfs[1]=PERIOD_M15;
-   tfs[2]=PERIOD_M30;
-
-   for(int t=0;t<3;t++)
-   {
-      int tf=tfs[t];
-
-      string stageError="";
-
-      int hs=BF_CompletedShiftDetailed(
-         symbol,tf,baseClose,stageError
-      );
-
-      if(hs<1)
-      {
-         BF_SetError(error,
-            StringFormat("HTF_%d",tf),stageError);
-         ArrayResize(out,0);
-         return(-1);
-      }
-
-      if(!BF_CheckTAHistory(
-         symbol,tf,hs,stageError))
-      {
-         BF_SetError(error,
-            StringFormat("HTF_%d",tf),stageError);
-         ArrayResize(out,0);
-         return(-1);
-      }
-
-      double hta[];
-
-      int hn=TA_GetFeatures(
-         symbol,tf,hs,hta
-      );
-
-      if(hn!=BF_TA_FEATURES)
-      {
-         BF_SetError(error,
-            StringFormat("HTF_%d",tf),
-            StringFormat(
-               "TA_GetFeatures returned %d; expected %d. shift=%d bars=%d",
-               hn,BF_TA_FEATURES,hs,iBars(symbol,tf)
-            ));
-
-         ArrayResize(out,0);
-         return(-1);
-      }
-
-      // Only first 32 TA features are used on higher TFs.
-
-      for(int f=0;f<32;f++)
-         out[k++]=hta[f];
-   }
+   while(k<BF_FEATURES)
+      out[k++]=0.0;
 
    //===========================================================
    // FINAL VALIDATION
