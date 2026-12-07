@@ -14,7 +14,7 @@ input bool   AutoTriggerInitiallyOn  = true;
 input double MinCallConfidence        = 70.0;
 input double MinPutConfidence         = 70.0;
 
-input int    MaxInitialSamples        = 10000;
+input int    MaxInitialSamples        = 10000; // Deprecated: all available history is used
 input int    InitialEpochs            = 120;
 input double DesiredTrainingMSE       = 0.002;
 input double MinFavorablePoints       = 1.5;
@@ -418,7 +418,31 @@ double BOS_SampleWeight(datetime sampleTime,datetime newestTime)
    return MathPow(2.0,-ageDays/7.0);
 }
 
-bool BOS_TrainWeightedDataset(int ann,string fileName,int expectedCount,int epochs)
+double BOS_WeightedDatasetMSE(int ann,int h,int rows,datetime newest)
+{
+   FileSeek(h,0,SEEK_SET);
+   FileReadNumber(h); FileReadNumber(h); FileReadNumber(h); FileReadNumber(h);
+   double weightedError=0.0,weightSum=0.0;
+   double x[256],y[4];
+   for(int n=0;n<rows;n++)
+   {
+      datetime ts=(datetime)FileReadNumber(h);
+      for(int i=0;i<BOS_INPUTS;i++) x[i]=FileReadNumber(h);
+      for(int j=0;j<BOS_OUTPUTS;j++) y[j]=FileReadNumber(h);
+      double w=BOS_SampleWeight(ts,newest);
+      if(w<=0.0 || f2M_run(ann,x)!=0) return -1.0;
+      for(int k=0;k<BOS_OUTPUTS;k++)
+      {
+         double d=y[k]-f2M_get_output(ann,k);
+         weightedError+=w*d*d;
+      }
+      weightSum+=w*BOS_OUTPUTS;
+   }
+   if(weightSum<=0.0) return -1.0;
+   return weightedError/weightSum;
+}
+
+bool BOS_TrainWeightedDataset(int ann,string fileName,int expectedCount,int epochs,double desiredMSE)
 {
    int h=FileOpen(fileName,FILE_READ|FILE_TXT|FILE_ANSI);
    if(h==INVALID_HANDLE) return false;
@@ -457,8 +481,17 @@ bool BOS_TrainWeightedDataset(int ann,string fileName,int expectedCount,int epoc
             success=false; break;
          }
       }
-      if(success) BOS_Log("Weighted training epoch "+IntegerToString(epoch+1)+
-                          "/"+IntegerToString(epochs)+" completed.");
+      if(success)
+      {
+         double epochMSE=BOS_WeightedDatasetMSE(ann,h,rows,newest);
+         if(!MathIsValidNumber(epochMSE) || epochMSE<0.0) success=false;
+         else
+         {
+            BOS_Log("Weighted training epoch "+IntegerToString(epoch+1)+
+                    "/"+IntegerToString(epochs)+" MSE="+DoubleToString(epochMSE,8));
+            if(epochMSE<=desiredMSE) break;
+         }
+      }
    }
    FileClose(h);
    return success;
@@ -525,7 +558,7 @@ bool BOS_TrainInitialModel()
 
    int lastShift=MathMin(m1Bars-100,(m30Bars-110)*30);
 
-   lastShift=MathMin(lastShift,30+MaxInitialSamples);
+   // Use all available aligned history; no age-based sample cutoff.
 
    int firstShift=31;
 
@@ -561,11 +594,10 @@ bool BOS_TrainInitialModel()
 
    int resetResult=f2M_reset_MSE(ann);
 
-   string trainPath=BOS_DataPath(g_trainFile);
-
    BOS_Log("Starting initial FANN training.");
 
-   int trainResult=(BOS_TrainWeightedDataset(ann,trainPath,trainCount,InitialEpochs) ? 0 : -1);
+   int trainResult=(BOS_TrainWeightedDataset(ann,g_trainFile,trainCount,
+      InitialEpochs,DesiredTrainingMSE) ? 0 : -1);
 
    BOS_LogReturn("Initial training",trainResult);
 
@@ -1482,7 +1514,6 @@ int OnInit()
    if(AutoRunEveryNBars<0 ||
       MinCallConfidence<0.0 || MinCallConfidence>100.0 ||
       MinPutConfidence<0.0 || MinPutConfidence>100.0 ||
-      MaxInitialSamples<500 ||
       InitialEpochs<1 ||
       DesiredTrainingMSE<=0.0 ||
       MinFavorablePoints<0.0 ||

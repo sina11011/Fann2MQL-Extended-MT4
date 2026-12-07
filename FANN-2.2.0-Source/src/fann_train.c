@@ -112,6 +112,9 @@ FANN_EXTERNAL void FANN_API fann_train_weighted(struct fann *ann,
 	if(ann == NULL || input == NULL || desired_output == NULL) return;
 	if(sample_weight != sample_weight || sample_weight < 0.0 || sample_weight > 1.0) return;
 	if(sample_weight == 0.0) return;
+	/* Disable momentum so the previous sample's update cannot leak into
+	 * the current sample's weighted gradient contribution. */
+	ann->learning_momentum = 0.0f;
 	fann_run(ann, input);
 	fann_compute_MSE(ann, desired_output);
 	if(ann->train_errors == NULL) return;
