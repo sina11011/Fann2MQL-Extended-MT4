@@ -39,7 +39,6 @@ int BF_CompletedShiftDetailed(
    error="";
 
    int seconds=PeriodSeconds((ENUM_TIMEFRAMES)higherTF);
-
    if(seconds<=0)
    {
       BF_SetError(error,"TIMEFRAME",
@@ -48,76 +47,58 @@ int BF_CompletedShiftDetailed(
    }
 
    int bars=iBars(symbol,higherTF);
-
-   if(bars<=0)
+   if(bars<=1)
    {
       BF_SetError(error,"HISTORY",
-         StringFormat("No bars. TF=%d bars=%d",higherTF,bars));
+         StringFormat("Insufficient bars. TF=%d bars=%d",higherTF,bars));
       return(-1);
    }
 
+   // Locate the HTF candle containing the final second of the M1 sample.
+   // The -1 is intentional: a candle closing exactly at baseCloseTime
+   // must be eligible, while a candle opening at that instant is not.
    int s=iBarShift(symbol,higherTF,baseCloseTime-1,false);
 
    if(s<0)
    {
       BF_SetError(error,"BAR_SHIFT",
-         StringFormat(
-            "iBarShift failed. TF=%d sampleClose=%s bars=%d",
+         StringFormat("iBarShift failed. TF=%d sampleClose=%s bars=%d",
             higherTF,
             TimeToString(baseCloseTime,TIME_DATE|TIME_SECONDS),
-            bars
-         ));
+            bars));
       return(-1);
    }
 
    datetime barOpen=iTime(symbol,higherTF,s);
-
    if(barOpen<=0)
    {
       BF_SetError(error,"BAR_TIME",
-         StringFormat(
-            "Invalid iTime. TF=%d shift=%d bars=%d",
-            higherTF,s,bars
-         ));
+         StringFormat("Invalid iTime. TF=%d shift=%d",higherTF,s));
       return(-1);
    }
 
-   // If the located candle was not closed at sample close,
-   // move one bar into the past.
+   datetime barClose=barOpen+seconds;
 
-   if(barOpen+seconds>baseCloseTime)
+   // If the located bar is still forming at the sample close,
+   // use the immediately preceding completed HTF bar.
+   if(barClose>baseCloseTime)
       s++;
 
-   if(s<1)
+   if(s<1 || s>=bars)
    {
       BF_SetError(error,"CLOSED_BAR",
-         StringFormat(
-            "No completed candle available. TF=%d shift=%d",
-            higherTF,s
-         ));
+         StringFormat("No completed candle available. TF=%d shift=%d bars=%d",
+            higherTF,s,bars));
       return(-1);
    }
 
-   if(s>=bars)
-   {
-      BF_SetError(error,"SHIFT_RANGE",
-         StringFormat(
-            "Shift outside history. TF=%d shift=%d bars=%d",
-            higherTF,s,bars
-         ));
-      return(-1);
-   }
-
-   datetime completedOpen=iTime(symbol,higherTF,s);
-
-   if(completedOpen<=0 ||
-      completedOpen+seconds>baseCloseTime)
+   datetime selectedOpen=iTime(symbol,higherTF,s);
+   if(selectedOpen<=0 || selectedOpen+seconds>baseCloseTime)
    {
       BF_SetError(error,"CANDLE_ALIGNMENT",
-         StringFormat(
-            "Higher-TF candle alignment failed. TF=%d shift=%d",
-            higherTF,s
-         ));
+         StringFormat("Selected HTF candle is not closed at sample time. TF=%d shift=%d sampleClose=%s",
+            higherTF,s,
+            TimeToString(baseCloseTime,TIME_DATE|TIME_SECONDS)));
       return(-1);
    }
 
