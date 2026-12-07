@@ -1,6 +1,6 @@
 
 #property strict
-#property version   "2.24"
+#property version   "2.25"
 #property description "Binary Opportunity System - Silent NO OPPORTUNITY gating (BinaryModel compatibility)"
 
 #include <BinaryModel.mqh>
@@ -642,32 +642,129 @@ bool BOS_TrainInitialModel()
 }
 
 //====================================================================
-// Model initialization
-// Model file is checked ONLY once, in OnInit.
+// Daily model lifecycle
+// The model file's modification date is the only date marker.
+// Broker server date (TimeCurrent) determines whether it is current.
+// Only model + initial train/validation datasets may be deleted here.
+// Replay, replay state, pending/completed signals and logs are preserved.
 //====================================================================
+bool BOS_IsSameBrokerDate(datetime fileTime,datetime serverTime)
+{
+   if(fileTime<=0 || serverTime<=0)
+      return false;
+
+   return (TimeYear(fileTime)==TimeYear(serverTime) &&
+           TimeMonth(fileTime)==TimeMonth(serverTime) &&
+           TimeDay(fileTime)==TimeDay(serverTime));
+}
+
+bool BOS_DeleteIfExists(string fileName)
+{
+   if(!FileIsExist(fileName))
+      return true;
+
+   ResetLastError();
+
+   if(!FileDelete(fileName))
+   {
+      BOS_Log("Cannot delete stale file: "+fileName+
+              " | error="+IntegerToString(GetLastError()));
+      return false;
+   }
+
+   BOS_Log("Deleted stale initial-training file: "+fileName);
+   return true;
+}
+
+bool BOS_DeleteInitialModelFiles()
+{
+   // Deliberately do not touch replay, replay state, pending/completed
+   // signal records, chart objects or diagnostic logs.
+   bool modelDeleted=BOS_DeleteIfExists(g_modelFile);
+   bool trainDeleted=BOS_DeleteIfExists(g_trainFile);
+   bool validDeleted=BOS_DeleteIfExists(g_validFile);
+
+   return (modelDeleted && trainDeleted && validDeleted);
+}
+
 bool BOS_EnsureModel()
 {
-   string modelPath=BOS_DataPath(g_modelFile);
-
+   datetime brokerNow=TimeCurrent();
    bool modelExists=FileIsExist(g_modelFile);
 
    BOS_Log("Startup model existence="+
-           (modelExists?"true":"false"));
+           (modelExists?"true":"false")+
+           " | broker date="+TimeToString(brokerNow,TIME_DATE));
 
    if(modelExists)
    {
-      g_ann=BM_Load(modelPath);
+      ResetLastError();
+      datetime modelModified=(datetime)FileGetInteger(
+         g_modelFile,FILE_MODIFY_DATE);
 
-      if(g_ann>=0)
+      if(modelModified<=0)
       {
-         BOS_Log("Existing model loaded.");
-         return true;
+         BOS_Log("Cannot read model modification date. error="+
+                 IntegerToString(GetLastError()));
+         return false;
       }
 
-      BOS_Log("Existing model load failed.");
+      BOS_Log("Model modification date="+
+              TimeToString(modelModified,TIME_DATE));
+
+      if(!BOS_IsSameBrokerDate(modelModified,brokerNow))
+      {
+         BOS_Log("Model is not from the current broker date. "
+                 "Removing model and initial datasets.");
+         if(!BOS_DeleteInitialModelFiles())
+            return false;
+      }
+      else
+      {
+         g_ann=BM_Load(BOS_DataPath(g_modelFile));
+
+         if(g_ann>=0)
+         {
+            BOS_Log("Current-day model loaded.");
+            return true;
+         }
+
+         BOS_Log("Current-day model load failed. "
+                 "Removing model and rebuilding it.");
+         if(!BOS_DeleteInitialModelFiles())
+            return false;
+      }
+   }
+   else
+   {
+      // A missing model always starts a clean initial-training cycle.
+      // Remove only the two initial datasets if remnants exist.
+      if(!BOS_DeleteInitialModelFiles())
+         return false;
    }
 
-   return BOS_TrainInitialModel();
+   // With no model file present, the normal initial-training path runs.
+   if(!BOS_TrainInitialModel())
+      return false;
+
+   // Verify that training actually produced a model dated today.
+   if(!FileIsExist(g_modelFile))
+   {
+      BOS_Log("Initial training reported success but model file is missing.");
+      return false;
+   }
+
+   datetime savedModified=(datetime)FileGetInteger(
+      g_modelFile,FILE_MODIFY_DATE);
+
+   if(!BOS_IsSameBrokerDate(savedModified,TimeCurrent()))
+   {
+      BOS_Log("Saved model modification date does not match broker date.");
+      return false;
+   }
+
+   BOS_Log("Daily initial model training completed and verified.");
+   return true;
 }
 
 //====================================================================
@@ -1528,7 +1625,7 @@ int OnInit()
    BOS_InitFileNames();
 
    BOS_Log("==================================================");
-   BOS_Log("Binary Opportunity Expert 2.22 starting.");
+   BOS_Log("Binary Opportunity Expert 2.25 starting.");
    BOS_Log("Symbol="+Symbol());
    BOS_Log("Chart timeframe="+IntegerToString(Period()));
    BOS_Log("Trigger timeframe=M1");
