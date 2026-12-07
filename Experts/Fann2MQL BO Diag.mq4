@@ -1,7 +1,7 @@
 
 #property strict
-#property version   "2.22"
-#property description "Binary Opportunity System - Trigger Locking and Deferred Auto Scheduler"
+#property version   "2.24"
+#property description "Binary Opportunity System - Silent NO OPPORTUNITY gating (BinaryModel compatibility)"
 
 #include <BinaryModel.mqh>
 
@@ -1008,6 +1008,14 @@ bool BOS_SavePending(datetime signalTime,
                      double &outputs[],
                      double &features[])
 {
+   // Reject invalid opportunities before creating any file or chart object.
+   if(expiryMinutes<3 || expiryMinutes>30)
+      return false;
+
+   if(ArraySize(outputs)!=BOS_OUTPUTS ||
+      ArraySize(features)!=BOS_INPUTS)
+      return false;
+
    string name=BOS_PendingFile(signalTime,isCall);
 
    if(FileIsExist(name))
@@ -1230,7 +1238,11 @@ for(int i=0;i<BOS_OUTPUTS;i++)
    if(entry<=0.0 || signalTime<=0)
       return;
 
-   if(callConfidence>=MinCallConfidence &&
+   // A CALL signal is valid only when both its expiry and confidence
+   // outputs identify an actual opportunity. Otherwise do nothing:
+   // no pending file, chart object, alert or push notification.
+   if(callExpiry>=3 && callExpiry<=30 &&
+      callConfidence>=MinCallConfidence &&
       signalTime!=g_lastCallSignalTime)
    {
       datetime expiryTime=signalTime+callExpiry*60;
@@ -1254,7 +1266,10 @@ for(int i=0;i<BOS_OUTPUTS;i++)
       }
    }
 
-   if(putConfidence>=MinPutConfidence &&
+   // A PUT signal is valid only when both its expiry and confidence
+   // outputs identify an actual opportunity. Otherwise do nothing.
+   if(putExpiry>=3 && putExpiry<=30 &&
+      putConfidence>=MinPutConfidence &&
       signalTime!=g_lastPutSignalTime)
    {
       datetime expiryTime=signalTime+putExpiry*60;
