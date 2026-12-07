@@ -99,8 +99,8 @@ void BOS_InitFileNames()
    g_modelFile       = "B.O.Model_"+g_symbolKey+".net";
    g_trainFile       = "B.O.Train_"+g_symbolKey+".data";
    g_validFile       = "B.O.Valid_"+g_symbolKey+".data";
-   g_replayFile      = "BOP_"+g_symbolKey+"_Replay.bin";
-   g_replayStateFile = "BOP_"+g_symbolKey+"_Replay.state";
+   g_replayFile      = "BOP_"+g_symbolKey+"_ReplayV2.bin";
+   g_replayStateFile = "BOP_"+g_symbolKey+"_ReplayV2.state";
    g_pendingPrefix   = "BOP_"+g_symbolKey+"_Pending_";
    g_logFile         = "B.O.Diagnostic_"+g_symbolKey+".log";
 }
@@ -374,10 +374,10 @@ bool BOS_CreateDatasets(string symbol,
    }
 
    FileWriteString(hTrain,
-                   IntegerToString(trainCount)+" 256 4\r\n");
+                   IntegerToString(trainCount)+" 256 4 1\r\n");
 
    FileWriteString(hValid,
-                   IntegerToString(validCount)+" 256 4\r\n");
+                   IntegerToString(validCount)+" 256 4 1\r\n");
 
    int index=0;
 
@@ -390,9 +390,10 @@ bool BOS_CreateDatasets(string symbol,
          continue;
 
       BOS_BuildTargets(symbol,shift,targets);
-
+      datetime sourceTime=iTime(symbol,PERIOD_M1,shift);
+      if(sourceTime<=0) continue;
       int handle=(index<trainCount ? hTrain : hValid);
-
+      FileWriteString(handle,DoubleToString((double)sourceTime,0)+"\r\n");
       BOS_WriteVectorLine(handle,features);
       BOS_WriteVectorLine(handle,targets);
 
@@ -410,45 +411,99 @@ bool BOS_CreateDatasets(string symbol,
    return (index==total);
 }
 
+double BOS_SampleWeight(datetime sampleTime,datetime newestTime)
+{
+   if(sampleTime<=0 || newestTime<=0 || sampleTime>newestTime) return 0.0;
+   double ageDays=(double)(newestTime-sampleTime)/86400.0;
+   return MathPow(2.0,-ageDays/7.0);
+}
+
+bool BOS_TrainWeightedDataset(int ann,string fileName,int expectedCount,int epochs)
+{
+   int h=FileOpen(fileName,FILE_READ|FILE_TXT|FILE_ANSI);
+   if(h==INVALID_HANDLE) return false;
+   int rows=(int)FileReadNumber(h), inputs=(int)FileReadNumber(h);
+   int outputs=(int)FileReadNumber(h), format=(int)FileReadNumber(h);
+   if(rows!=expectedCount || inputs!=BOS_INPUTS || outputs!=BOS_OUTPUTS || format!=1)
+   { FileClose(h); BOS_Log("Weighted dataset header/version mismatch."); return false; }
+
+   datetime newest=0;
+   for(int n=0;n<rows;n++)
+   {
+      datetime ts=(datetime)FileReadNumber(h);
+      if(ts>newest) newest=ts;
+      for(int i=0;i<BOS_INPUTS+BOS_OUTPUTS;i++) FileReadNumber(h);
+   }
+   if(newest<=0) { FileClose(h); return false; }
+
+   bool success=true;
+   for(int epoch=0;epoch<epochs && success;epoch++)
+   {
+      FileSeek(h,0,SEEK_SET);
+      FileReadNumber(h); FileReadNumber(h); FileReadNumber(h); FileReadNumber(h);
+      for(int n=0;n<rows;n++)
+      {
+         datetime ts=(datetime)FileReadNumber(h);
+         double x[256],y[4];
+         for(int a=0;a<BOS_INPUTS;a++) x[a]=FileReadNumber(h);
+         for(int b=0;b<BOS_OUTPUTS;b++) y[b]=FileReadNumber(h);
+         double weight=BOS_SampleWeight(ts,newest);
+         if(weight<=0.0 || !MathIsValidNumber(weight)) { success=false; break; }
+         int result=f2M_train_weighted(ann,x,y,weight);
+         if(result!=0)
+         {
+            BOS_Log("Weighted initial training DLL error. epoch="+IntegerToString(epoch)+
+                    " sample="+IntegerToString(n)+" result="+IntegerToString(result));
+            success=false; break;
+         }
+      }
+      if(success) BOS_Log("Weighted training epoch "+IntegerToString(epoch+1)+
+                          "/"+IntegerToString(epochs)+" completed.");
+   }
+   FileClose(h);
+   return success;
+}
+
 bool BOS_ValidateModel(int ann,int expectedCount)
 {
-   int h=FileOpen(g_validFile,
-                  FILE_READ|FILE_TXT|FILE_ANSI);
+   int h=FileOpen(g_validFile,FILE_READ|FILE_TXT|FILE_ANSI);
+   if(h==INVALID_HANDLE) return false;
+   int rows=(int)FileReadNumber(h), inputs=(int)FileReadNumber(h);
+   int outputs=(int)FileReadNumber(h), format=(int)FileReadNumber(h);
+   if(rows!=expectedCount || inputs!=BOS_INPUTS || outputs!=BOS_OUTPUTS || format!=1)
+   { FileClose(h); return false; }
 
-   if(h==INVALID_HANDLE)
-      return false;
-
-   FileReadNumber(h);
-   FileReadNumber(h);
-   FileReadNumber(h);
-
-   double x[256];
-   double y[4];
-
-   for(int n=0;n<expectedCount;n++)
+   datetime newest=0;
+   for(int n=0;n<rows;n++)
    {
-      for(int i=0;i<BOS_INPUTS;i++)
-         x[i]=FileReadNumber(h);
-
-      for(int j=0;j<BOS_OUTPUTS;j++)
-         y[j]=FileReadNumber(h);
-
-      int result=f2M_test(ann,x,y);
-
-      if(result!=0)
-      {
-         FileClose(h);
-         return false;
-      }
+      datetime ts=(datetime)FileReadNumber(h);
+      if(ts>newest) newest=ts;
+      for(int i=0;i<BOS_INPUTS+BOS_OUTPUTS;i++) FileReadNumber(h);
    }
+   if(newest<=0) { FileClose(h); return false; }
 
+   FileSeek(h,0,SEEK_SET);
+   FileReadNumber(h); FileReadNumber(h); FileReadNumber(h); FileReadNumber(h);
+   double weightedError=0.0,weightSum=0.0;
+   double x[256],y[4];
+   for(int n=0;n<rows;n++)
+   {
+      datetime ts=(datetime)FileReadNumber(h);
+      for(int i=0;i<BOS_INPUTS;i++) x[i]=FileReadNumber(h);
+      for(int j=0;j<BOS_OUTPUTS;j++) y[j]=FileReadNumber(h);
+      double w=BOS_SampleWeight(ts,newest);
+      if(w<=0.0 || f2M_run(ann,x)!=0) { FileClose(h); return false; }
+      for(int k=0;k<BOS_OUTPUTS;k++)
+      {
+         double d=y[k]-f2M_get_output(ann,k);
+         weightedError+=w*d*d;
+      }
+      weightSum+=w*BOS_OUTPUTS;
+   }
    FileClose(h);
-
-   double mse=f2M_get_MSE(ann);
-
-   Print("Initial validation MSE = ",
-         DoubleToString(mse,8));
-
+   if(weightSum<=0.0) return false;
+   double mse=weightedError/weightSum;
+   Print("Initial weighted validation MSE = ",DoubleToString(mse,8));
    return (MathIsValidNumber(mse) && mse>=0.0);
 }
 
@@ -510,11 +565,7 @@ bool BOS_TrainInitialModel()
 
    BOS_Log("Starting initial FANN training.");
 
-   int trainResult=f2M_train_on_file_string(
-      ann,
-      trainPath,
-      InitialEpochs,
-      (float)DesiredTrainingMSE);
+   int trainResult=(BOS_TrainWeightedDataset(ann,trainPath,trainCount,InitialEpochs) ? 0 : -1);
 
    BOS_LogReturn("Initial training",trainResult);
 
@@ -638,10 +689,11 @@ bool BOS_WriteReplayState(int count,int next)
 // IMPORTANT: This function does NOT train the network.
 //====================================================================
 bool BOS_ReplayAppend(double &features[],
-                      double &target[])
+                      double &target[],
+                      datetime sourceTime)
 {
    if(ArraySize(features)!=BOS_INPUTS ||
-      ArraySize(target)!=BOS_OUTPUTS)
+      ArraySize(target)!=BOS_OUTPUTS || sourceTime<=0)
       return false;
 
    int count,next;
@@ -665,7 +717,7 @@ bool BOS_ReplayAppend(double &features[],
       return false;
    }
 
-   long recordBytes=260*8;
+   long recordBytes=261*8;
 
    FileSeek(h,(long)next*recordBytes,SEEK_SET);
 
@@ -674,6 +726,7 @@ bool BOS_ReplayAppend(double &features[],
 
    for(int j=0;j<BOS_OUTPUTS;j++)
       FileWriteDouble(h,target[j]);
+   FileWriteDouble(h,(double)sourceTime);
 
    FileFlush(h);
    FileClose(h);
@@ -693,95 +746,61 @@ bool BOS_ReplayAppend(double &features[],
 //====================================================================
 bool BOS_TrainReplayBatch()
 {
-   if(g_ann<0)
-      return false;
-
+   if(g_ann<0) return false;
    int count,next;
+   if(!BOS_ReadReplayState(count,next)) return false;
+   if(count<=0) return true;
+   int h=FileOpen(g_replayFile,FILE_BIN|FILE_READ);
+   if(h==INVALID_HANDLE) return false;
 
-   if(!BOS_ReadReplayState(count,next))
-      return false;
+   g_trainingInProgress=true; g_onlineTraining=true;
+   BOS_UpdateAutoButton(); BOS_UpdateManualButton();
+   BOS_Log("WEIGHTED ONLINE TRAINING STARTED. Records="+IntegerToString(count));
 
-   if(count<=0)
-      return true;
-
-   int h=FileOpen(g_replayFile,
-                  FILE_BIN|FILE_READ);
-
-   if(h==INVALID_HANDLE)
-      return false;
-
-   g_trainingInProgress=true;
-   g_onlineTraining=true;
-   BOS_UpdateAutoButton();
-   BOS_UpdateManualButton();
-
-   BOS_Log("ONLINE BATCH TRAINING STARTED. Records="+
-           IntegerToString(count));
-
-   int resetResult=f2M_reset_MSE(g_ann);
-
-   BOS_LogReturn("Online batch reset MSE",resetResult);
-
-   long recordBytes=260*8;
-
+   long recordBytes=261*8;
    int oldest=(next-count+ReplayCapacity)%ReplayCapacity;
-
-   bool success=true;
+   datetime newest=0;
+   for(int r=0;r<count;r++)
+   {
+      int slot=(oldest+r)%ReplayCapacity;
+      FileSeek(h,(long)slot*recordBytes+260*8,SEEK_SET);
+      datetime ts=(datetime)FileReadDouble(h);
+      if(ts>newest) newest=ts;
+   }
+   bool success=(newest>0);
+   int resetResult=f2M_reset_MSE(g_ann);
+   BOS_LogReturn("Weighted online reset MSE",resetResult);
 
    for(int epoch=0;epoch<OnlineReplayEpochs && success;epoch++)
    {
       for(int r=0;r<count;r++)
       {
          int slot=(oldest+r)%ReplayCapacity;
-
          FileSeek(h,(long)slot*recordBytes,SEEK_SET);
-
-         double x[256];
-         double y[4];
-
-         for(int a=0;a<BOS_INPUTS;a++)
-            x[a]=FileReadDouble(h);
-
-         for(int b=0;b<BOS_OUTPUTS;b++)
-            y[b]=FileReadDouble(h);
-
-         int result=f2M_train(g_ann,x,y);
-
+         double x[256],y[4];
+         for(int a=0;a<BOS_INPUTS;a++) x[a]=FileReadDouble(h);
+         for(int b=0;b<BOS_OUTPUTS;b++) y[b]=FileReadDouble(h);
+         datetime ts=(datetime)FileReadDouble(h);
+         double weight=BOS_SampleWeight(ts,newest);
+         if(weight<=0.0 || !MathIsValidNumber(weight))
+         { BOS_Log("Invalid replay sample weight. slot="+IntegerToString(slot)); success=false; break; }
+         int result=f2M_train_weighted(g_ann,x,y,weight);
          if(result!=0)
          {
-            BOS_Log("Online batch training failed. Epoch="+
-                    IntegerToString(epoch)+
-                    " record="+IntegerToString(r));
-
-            success=false;
-            break;
+            BOS_Log("Weighted replay DLL error. epoch="+IntegerToString(epoch)+
+                    " record="+IntegerToString(r)+" result="+IntegerToString(result));
+            success=false; break;
          }
       }
    }
-
    FileClose(h);
+   if(success && !BM_Save(g_ann,BOS_DataPath(g_modelFile)))
+   { BOS_Log("Weighted online model save failed."); success=false; }
 
-   if(success)
-   {
-      bool saved=BM_Save(g_ann,
-                         BOS_DataPath(g_modelFile));
-
-      if(!saved)
-      {
-         BOS_Log("Online batch model save failed.");
-         success=false;
-      }
-   }
-
-   g_onlineTraining=false;
-   g_trainingInProgress=false;
-   BOS_UpdateAutoButton();
-   BOS_UpdateManualButton();
-
-   BOS_Log(success ?
-           "ONLINE BATCH TRAINING COMPLETED." :
-           "ONLINE BATCH TRAINING FAILED.");
-
+   g_onlineTraining=false; g_trainingInProgress=false;
+   BOS_UpdateAutoButton(); BOS_UpdateManualButton();
+   BOS_Log(success ? "WEIGHTED ONLINE TRAINING COMPLETED." :
+                     "WEIGHTED ONLINE TRAINING FAILED.");
    return success;
 }
 
@@ -1098,7 +1117,7 @@ bool BOS_ProcessOnePending(string fileName)
    }
 
    // Append the realized result first. Keep the pending record if append fails.
-   if(!BOS_ReplayAppend(features,target))
+   if(!BOS_ReplayAppend(features,target,signalTime-60))
    {
       BOS_Log("Could not append expired outcome. Pending retained: "+
               fileName);

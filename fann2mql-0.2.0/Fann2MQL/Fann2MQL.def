@@ -11,6 +11,7 @@ f2M_randomize_weights
 f2M_get_num_input
 f2M_get_num_output
 f2M_train
+f2M_train_weighted
 f2M_train_fast
 f2M_test
 f2M_get_MSE

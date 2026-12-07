@@ -181,6 +181,15 @@ FANN2MQL_API int __stdcall f2M_train(int ann, double *input_vector, double *outp
     return 0;
 }
 
+FANN2MQL_API int __stdcall f2M_train_weighted(int ann, double *input_vector, double *output_vector, double sample_weight)
+{
+    if (ann < 0 || ann > _ann || _fanns[ann] == NULL) return -1;
+    if (input_vector == NULL || output_vector == NULL) return -1;
+    if (sample_weight != sample_weight || sample_weight < 0.0 || sample_weight > 1.0) return -2;
+    fann_train_weighted(_fanns[ann], input_vector, output_vector, sample_weight);
+    return 0;
+}
+
 FANN2MQL_API int __stdcall f2M_train_fast(int ann, double *input_vector, double *output_vector)
 {
     if (ann<0 || ann>_ann || _fanns[ann]==NULL) return -1;

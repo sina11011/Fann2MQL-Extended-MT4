@@ -3,7 +3,7 @@ name: Build Fann2MQL for MT4 (Win32)
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'feature/**' ]
   pull_request:
 
 permissions:
@@ -67,6 +67,7 @@ jobs:
           $exports = (& $dumpbin /exports $dll 2>&1 | Out-String)
           if ($exports -notmatch 'f2M_create_standard_array') { throw 'Required export f2M_create_standard_array is missing.' }
           if ($exports -notmatch 'f2M_create_standard') { throw 'Legacy export f2M_create_standard is missing.' }
+          if ($exports -notmatch 'f2M_train_weighted') { throw 'Weighted training export f2M_train_weighted is missing.' }
           Write-Host 'Verified: both DLLs are x86 and required exports are present.'
 
       - name: Upload MT4 DLL artifacts
