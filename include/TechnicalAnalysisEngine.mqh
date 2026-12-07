@@ -4,8 +4,8 @@
 
 #property strict
 
-#define TA_VERSION "1.0"
-#define TA_FEATURE_COUNT 64
+#define TA_VERSION "1.1"
+#define TA_FEATURE_COUNT 72
 #define TA_EPSILON 0.00000001
 
 //==============================================================
@@ -588,6 +588,45 @@ TA_Add(features,TA_Clip(
 
    TA_Add(features,TA_N(
       TA_Sign(c-o)*TA_Clip(volumeRatio,0.0,2.0)/2.0));
+
+   //===========================================================
+   // GROUP 8: M1 CANDLE / PRICE-ACTION PATTERNS (8 FEATURES)
+   //===========================================================
+
+   double previousOpen=iOpen(symbol,timeframe,shift+1);
+   double candleUpper=TA_Ratio(h-MathMax(o,c),range);
+   double candleLower=TA_Ratio(MathMin(o,c)-l,range);
+   double candleBody=TA_Ratio(body,range);
+
+   // 64: Inside bar
+   TA_Add(features,(h<h1 && l>l1) ? 1.0:0.0);
+
+   // 65: Outside bar
+   TA_Add(features,(h>h1 && l<l1) ? 1.0:0.0);
+
+   // 66: Bullish lower-wick rejection / pin bar
+   TA_Add(features,TA_Clip(candleLower/0.70,0.0,1.0)*
+      TA_Clip((0.20-candleUpper)/0.20,0.0,1.0)*
+      TA_Clip((0.45-candleBody)/0.45,0.0,1.0));
+
+   // 67: Bearish upper-wick rejection / pin bar
+   TA_Add(features,TA_Clip(candleUpper/0.70,0.0,1.0)*
+      TA_Clip((0.20-candleLower)/0.20,0.0,1.0)*
+      TA_Clip((0.45-candleBody)/0.45,0.0,1.0));
+
+   // 68: Bullish two-candle outside reversal
+   TA_Add(features,(c>o && c1<previousOpen &&
+      o<=c1 && c>=previousOpen) ? 1.0:0.0);
+
+   // 69: Bearish two-candle outside reversal
+   TA_Add(features,(c<o && c1>previousOpen &&
+      o>=c1 && c<=previousOpen) ? 1.0:0.0);
+
+   // 70: Close location value, normalized to [-1,1]
+   TA_Add(features,TA_N(2.0*TA_Ratio(c-l,range)-1.0));
+
+   // 71: Five-bar directional displacement relative to ATR
+   TA_Add(features,TA_N((c-iClose(symbol,timeframe,shift+5))/(atr*3.0)));
 
    //===========================================================
    // FINAL VALIDATION
