@@ -424,6 +424,8 @@ double BOS_WeightedDatasetMSE(int ann,int h,int rows,datetime newest)
    FileReadNumber(h); FileReadNumber(h); FileReadNumber(h); FileReadNumber(h);
    double weightedError=0.0,weightSum=0.0;
    double x[256],y[4];
+   ArrayInitialize(x,0.0);
+   ArrayInitialize(y,0.0);
    for(int n=0;n<rows;n++)
    {
       datetime ts=(datetime)FileReadNumber(h);
@@ -469,6 +471,8 @@ bool BOS_TrainWeightedDataset(int ann,string fileName,int expectedCount,int epoc
       {
          datetime ts=(datetime)FileReadNumber(h);
          double x[256],y[4];
+   ArrayInitialize(x,0.0);
+   ArrayInitialize(y,0.0);
          for(int a=0;a<BOS_INPUTS;a++) x[a]=FileReadNumber(h);
          for(int b=0;b<BOS_OUTPUTS;b++) y[b]=FileReadNumber(h);
          double weight=BOS_SampleWeight(ts,newest);
@@ -519,6 +523,8 @@ bool BOS_ValidateModel(int ann,int expectedCount)
    FileReadNumber(h); FileReadNumber(h); FileReadNumber(h); FileReadNumber(h);
    double weightedError=0.0,weightSum=0.0;
    double x[256],y[4];
+   ArrayInitialize(x,0.0);
+   ArrayInitialize(y,0.0);
    for(int n=0;n<rows;n++)
    {
       datetime ts=(datetime)FileReadNumber(h);
@@ -907,6 +913,8 @@ bool BOS_TrainReplayBatch()
          int slot=(oldest+r)%ReplayCapacity;
          FileSeek(h,(long)slot*recordBytes,SEEK_SET);
          double x[256],y[4];
+   ArrayInitialize(x,0.0);
+   ArrayInitialize(y,0.0);
          for(int a=0;a<BOS_INPUTS;a++) x[a]=FileReadDouble(h);
          for(int b=0;b<BOS_OUTPUTS;b++) y[b]=FileReadDouble(h);
          datetime ts=(datetime)FileReadDouble(h);
