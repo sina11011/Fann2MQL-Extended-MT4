@@ -96,7 +96,7 @@ string BOS_DataPath(string fileName)
 void BOS_InitFileNames()
 {
    g_symbolKey       = BOS_SymbolToken(Symbol());
-   g_modelFile       = "B.O.Model_M1V2_"+g_symbolKey+".net";
+   g_modelFile       = "B.O.Model_"+g_symbolKey+".net";
    g_trainFile       = "B.O.Train_"+g_symbolKey+".data";
    g_validFile       = "B.O.Valid_"+g_symbolKey+".data";
    g_replayFile      = "BOP_"+g_symbolKey+"_ReplayV2.bin";
